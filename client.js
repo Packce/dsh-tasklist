@@ -473,6 +473,7 @@ window.__ModuleLoader__.load({
 
       const renderCheckin = () => {
         const btn = { padding: '4px 12px', borderRadius: 999, border: '1px solid var(--dsw-alias-border-weak, rgba(255,255,255,.2))', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12 }
+        const pending = todays.filter((task) => !decisionOf(task).completed)
         return h('div', { style: { marginTop: 18, display: 'flex', flexDirection: 'column', gap: 10 } },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
             h('strong', null, `今日完成情况（${todays.length}）`),
@@ -502,18 +503,20 @@ window.__ModuleLoader__.load({
               }),
             )
           }),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
-            h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' } },
-              h('input', { type: 'radio', checked: strategy === 'nextday', onChange: () => setStrategy('nextday') }),
-              '把今日未完成的顺延到下一天',
-            ),
-            h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' } },
-              h('input', { type: 'radio', checked: strategy === 'postpone', onChange: () => setStrategy('postpone') }),
-              '把后续所有任务整体延后一天',
-            ),
-            h('span', { style: { flex: 1 } }),
-            h('button', { type: 'button', style: { ...btn, fontWeight: 600 }, onClick: () => void doCheckin() }, '提交'),
-          ),
+          pending.length === 0
+            ? null
+            : h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+                h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' } },
+                  h('input', { type: 'radio', checked: strategy === 'nextday', onChange: () => setStrategy('nextday') }),
+                  '把今日未完成的顺延到下一天',
+                ),
+                h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' } },
+                  h('input', { type: 'radio', checked: strategy === 'postpone', onChange: () => setStrategy('postpone') }),
+                  '把后续所有任务整体延后一天',
+                ),
+                h('span', { style: { flex: 1 } }),
+                h('button', { type: 'button', style: { ...btn, fontWeight: 600 }, onClick: () => void doCheckin() }, '提交'),
+              ),
           note2 !== '' ? h('div', { style: { opacity: 0.75 } }, note2) : null,
           stats === null ? null : h('div', { style: { marginTop: 6, padding: '8px 10px', borderRadius: 8, background: 'var(--dsw-alias-bg-subtle, rgba(255,255,255,.04))' } },
             h('div', { style: { fontWeight: 600 } }, `拖延统计：共 ${stats.total} 次`),
@@ -657,7 +660,7 @@ window.__ModuleLoader__.load({
             ...[
               ['appId', 'App ID', 'cli_xxxxx', false],
               ['appSecret', 'App Secret', settings.info?.FEISHU_APP_SECRET?.configured ? '已配置（不回显），输入新值可覆盖' : '未配置', true],
-              ['folderToken', '目标文件夹 Token', 'fldcnxxxxx', false],
+              ['folderToken', '目标文件夹 Token', 'xxxxxxxx', false],
               ['webBase', '控制台域名（可选）', 'https://xxx.feishu.cn', false],
               ['notifyTime', '每日提醒时间（HH:MM）', '22:00', false],
               ['chatId', '提醒接收群 Chat ID（可选，留空则不发提醒）', 'oc_xxxx', false],
