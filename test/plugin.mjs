@@ -21,7 +21,7 @@ function walkSchema(node, path) {
 }
 
 // ---------- mock ctx ----------
-const reg = { tools: [], sections: [], commands: [], routes: [] }
+const reg = { tools: [], sections: [], commands: [], routes: [], listeners: {}, listenerOptions: {} }
 const fakeCreds = {
   resolve: async (ref) => {
     const map = {
@@ -38,6 +38,7 @@ const ctx = {
   tools: { register: (def) => { reg.tools.push(def); return () => {} } },
   logger: { info() {}, warn() {}, error() {} },
   effect: (fn) => { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },
+  on: (name, handler, options) => { reg.listeners[name] = handler; reg.listenerOptions[name] = options; return () => {} },
   inject: (deps, callback) => {
     const fake = {
       effect: (fn) => { const disposer = fn(); return typeof disposer === 'function' ? disposer : () => {} },
@@ -63,7 +64,30 @@ assert.equal(reg.sections.length, 1)
 assert.equal(reg.commands.length, 1)
 assert.equal(reg.commands[0].name, 'tasklist')
 assert.equal(reg.sections[0].order, 2410)
-console.log('✓ 注册：2 工具 / 1 指令 / 1 提示段')
+assert.equal(typeof reg.listeners['user-questions/request'], 'function', '应监听会话提问事件')
+assert.equal(typeof reg.listeners['approval/request'], 'function', '应监听审批事件')
+assert.equal(reg.listenerOptions['user-questions/request']?.global, true, '会话提问监听必须注册为 global')
+assert.equal(reg.listenerOptions['approval/request']?.global, true, '审批监听必须注册为 global')
+assert.equal(reg.listenerOptions['user-questions/request']?.prepend, true, '会话提问监听必须 prepend，排在回答方之前')
+assert.equal(reg.listenerOptions['approval/request']?.prepend, true, '审批监听必须 prepend，排在回答方之前')
+console.log('✓ 注册：2 工具 / 1 指令 / 1 提示段 / 2 个待确认事件监听')
+
+// 会话提问事件：等待确认期间会被记录，事件结束后清理
+const { listPending } = await import('../src/pending.js')
+let releaseQuestion
+const waitingAnswer = new Promise((resolve) => { releaseQuestion = resolve })
+const questionPromise = reg.listeners['user-questions/request'](
+  { agent: { id: 'sess-1' }, questions: [{ question: '发布这份清单吗？' }] },
+  () => waitingAnswer,
+)
+await Promise.resolve()
+const pendingDuring = listPending('sess-1')
+assert.equal(pendingDuring.length, 1, '等待确认期间应记录待确认事项')
+assert.equal(pendingDuring[0].title, '发布这份清单吗？')
+releaseQuestion({ answers: [] })
+await questionPromise
+assert.equal(listPending('sess-1').length, 0, '事件结束后应清理待确认事项')
+console.log('✓ 会话待确认事件记录与清理正常')
 
 for (const tool of reg.tools) {
   assert.equal(typeof tool.execute, 'function', `${tool.name} 缺少 execute`)
@@ -177,6 +201,9 @@ globalThis.fetch = async (url, init = {}) => {
   if (new RegExp(`/views/[^/]+/timebar${q}`, 'u').test(href)) {
     return json({ code: 0, data: {} })
   }
+  if (new RegExp(`/views/[^/]+/(visible_fields|group|filter|sort)${q}`, 'u').test(href)) {
+    return json({ code: 0, data: {} })
+  }
   if (new RegExp(`/base/v3/bases/[^/]+/tables/[^/]+/views${q}`, 'u').test(href)) {
     return init.method === 'POST'
       ? json({ code: 0, data: { id: 'vw_cal', name: body.name, type: body.type } })
@@ -216,6 +243,30 @@ try {
     end_time: '结束时刻',
     title: '任务',
   }, 'timebar 必须用字段名而非字段 id')
+
+  // 飞书端四象限看板与复盘视图
+  const groupCall = calls.find(c => c.method === 'PUT' && c.url.includes('/group'))
+  assert.ok(groupCall, '缺少四象限分组配置请求')
+  assert.deepEqual(groupCall.body, { group_config: [{ field: '象限', desc: false }] })
+  const filterCalls = calls.filter(c => c.method === 'PUT' && c.url.includes('/filter'))
+  const quadrantFilter = filterCalls.find(c => Array.isArray(c.body?.conditions)
+    && c.body.conditions.some(cond => Array.isArray(cond) && cond[0] === '状态' && cond[1] === '!='))
+  assert.ok(quadrantFilter, '缺少四象限排除已完成的筛选')
+  assert.ok(JSON.stringify(quadrantFilter.body).includes('纳入四象限'), '四象限视图必须排除未纳入的任务')
+  assert.ok(filterCalls.some(c => JSON.stringify(c.body).includes('"=="') && JSON.stringify(c.body).includes('已完成')), '缺少复盘只看已完成的筛选')
+  const sortCall = calls.find(c => c.method === 'PUT' && c.url.includes('/sort'))
+  assert.ok(sortCall, '缺少复盘排序配置请求')
+  assert.deepEqual(sortCall.body, { sort_config: [{ field: '完成时间', desc: true }] })
+  const visibleCalls = calls.filter(c => c.method === 'PUT' && c.url.includes('/visible_fields'))
+  assert.ok(visibleCalls.some(c => c.body.visible_fields.includes('完成时间')), '复盘视图应包含完成时间列')
+  const reviewVisible = visibleCalls.find(c => c.body.visible_fields.includes('完成时间')).body.visible_fields
+  assert.ok(reviewVisible.indexOf('内容范围') < reviewVisible.indexOf('优先级'), '复盘视图：内容范围必须在优先级之前')
+  assert.ok(reviewVisible.indexOf('优先级') < reviewVisible.indexOf('象限'), '复盘视图：优先级必须在象限之前')
+  assert.ok(reviewVisible.indexOf('耗时(分钟)') < reviewVisible.indexOf('完成时间'), '复盘视图：耗时必须在完成时间之前')
+  const quadrantVisibleCall = visibleCalls.find(c => c.body.visible_fields.includes('任务编号') && !c.body.visible_fields.includes('完成时间'))
+  assert.ok(quadrantVisibleCall, '四象限视图应配置可见字段')
+  const quadrantVisible = quadrantVisibleCall.body.visible_fields
+  assert.ok(quadrantVisible.indexOf('内容范围') < quadrantVisible.indexOf('优先级'), '四象限视图：内容范围必须在优先级之前')
 
   // 「未开始」必须配成灰色，环形图分段配色取自选项颜色
   const colorCall = calls.find(c => c.method === 'PUT' && c.url.includes('/base/v3/') && c.url.includes('/fields/'))

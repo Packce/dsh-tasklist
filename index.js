@@ -18,6 +18,7 @@ import { createApiHandler } from './src/api.js'
 import { FeishuClient } from './src/feishu.js'
 import { listOverviewTasks, loadOverviewState } from './src/overview.js'
 import { buildReminderText, loadNotifyConfig, localHHMM, localYMD } from './src/daily.js'
+import { dropPending, markPendingListeners, nextPendingId, recordPending } from './src/pending.js'
 
 export const name = 'dsh-tasklist'
 // agents / sessions / llm 供 /tasklist/api 下的复习投递与模型列表使用
@@ -36,6 +37,7 @@ const PREVIEW_DESCRIPTION = [
   '你必须自己完成拆解：逐条给出任务的编号、标题、预计耗时、优先级与依赖。',
   '每项任务尽量给出 contentRange（内容范围）：对应书/资料/视频的具体部分，如 P102-106、第3章、视频P21，直接写用户能定位到的那一段；没有明确部分时留空。',
   '粒度未由用户说明时，不要猜：先问清楚是粗(60~120分钟)、中(30~60分钟)、细(15~30分钟)。',
+  '如果任务数预计达到 15 项，或资料是整本书、整门课、整套视频等大型清单，必须先问用户是否加入四象限，并用 includeInQuadrant 传入 true/false；不要自行假设。',
   '学习类任务请补充 knowledge(知识点)、selfTest(自测题)、review(复习节点)；',
   '工作类任务请补充 deliverable(交付物)、acceptance(验收标准)、risks(风险点)。',
 ].join('')
@@ -97,9 +99,10 @@ export function apply(ctx) {
         `1. 粒度未说明就先问：粗(60~120 分钟/任务)、中(30~60)、细(15~30)。不要默认。`,
         `2. 先 ${PREVIEW_TOOL} 出预览并展示给用户，得到确认后才 ${PUBLISH_TOOL}。`,
         '3. 每个任务必须给编号、标题、预计耗时、优先级(must/optional)与 dependsOn；并尽量给出 contentRange（内容范围，如 P102-106、第3章、视频P21）。',
-        '4. 学习类补 knowledge/selfTest/review；工作类补 deliverable/acceptance/risks。',
-        '5. 排期只用用户给出的具体时段（weeklySlots），不要自行平均分配。',
-        '6. 写入失败时如实报告错误，并告知本地 Markdown 草稿路径。',
+        '4. 如果任务数预计达到 15 项，或资料是整本书、整门课、整套视频等大型清单，必须先问用户是否加入四象限，并把回答传入 includeInQuadrant（true/false）；不要自行假设。',
+        '5. 学习类补 knowledge/selfTest/review；工作类补 deliverable/acceptance/risks。',
+        '6. 排期只用用户给出的具体时段（weeklySlots），不要自行平均分配。',
+        '7. 写入失败时如实报告错误，并告知本地 Markdown 草稿路径。',
       ].join('\n'),
     })
   })
@@ -208,6 +211,72 @@ export function apply(ctx) {
     }), 'dsh-tasklist: /tasklist/api routes')
   })
 
+  // ---------- 会话待确认事项：只观察，不认领请求 ----------
+  const sessionIdOf = (value) => {
+    const agent = value?.agent
+    if (agent === undefined || agent === null) return ''
+    return sessionIdOfAgent(agent)
+  }
+  const sessionIdOfAgent = (agent) => {
+    if (agent === undefined || agent === null) return ''
+    if (typeof agent.id === 'string' && agent.id !== '') return agent.id
+    if (typeof agent.sessionId === 'string' && agent.sessionId !== '') return agent.sessionId
+    return ''
+  }
+  const currentSessionId = () => {
+    try {
+      return sessionIdOfAgent(ctx.get('agents')?.currentInitiator?.())
+    } catch {
+      return ''
+    }
+  }
+  if (typeof ctx.on === 'function') {
+    // 这些事件按 agent 作用域派发；插件要跨会话观察，必须显式注册为 global。
+    // prepend 确保排在真正的回答/审批方之前，否则对方不调用 next() 时我们永远收不到事件。
+    ctx.on('user-questions/request', async (request, next) => {
+      const questions = Array.isArray(request?.questions) ? request.questions : []
+      const first = questions[0]
+      const title = String(first?.question ?? first?.header ?? '回答会话提问').slice(0, 200)
+      const description = questions.map(item => String(item?.question ?? '')).filter(item => item !== '').join('\n')
+      const entryId = request?.wait?.callId === undefined
+        ? nextPendingId('question')
+        : String(request.wait.callId)
+      const reference = recordPending(sessionIdOf(request) || currentSessionId(), {
+        entryType: 'question',
+        entryId,
+        title,
+        description: description === '' ? title : description,
+      })
+      try {
+        return await next()
+      } finally {
+        dropPending(reference)
+      }
+    }, { global: true, prepend: true })
+
+    ctx.on('approval/request', async (request, next) => {
+      const display = request?.displayReason
+      const reason = display !== undefined && display !== null && typeof display === 'object'
+        ? (display.zh ?? display.en ?? '')
+        : (request?.reason ?? '')
+      const entryId = request?.callId === undefined
+        ? nextPendingId('approval')
+        : String(request.callId)
+      const reference = recordPending(sessionIdOf(request) || currentSessionId(), {
+        entryType: 'approval',
+        entryId,
+        title: `确认 ${String(request?.toolName ?? '工具')} 的执行`,
+        description: String(reason),
+      })
+      try {
+        return await next()
+      } finally {
+        dropPending(reference)
+      }
+    }, { global: true, prepend: true })
+    markPendingListeners(true)
+  }
+
   // 每日提醒：每 30 秒检查一次，到点后当天只发一次
   ctx.effect(() => {
     let lastSent = ''
@@ -315,6 +384,7 @@ export function buildInstruction(parsed, missing) {
   } else {
     lines.push('3. 如果排期所需的时间段不明确，请先问我。')
   }
+  lines.push('4. 如果这是大型清单（达到 15 项，或整本书、整门课、整套视频），先问我是否加入四象限，并把我的选择传入 includeInQuadrant。')
   return lines.join('\n')
 }
 

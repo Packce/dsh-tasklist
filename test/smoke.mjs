@@ -3,6 +3,7 @@ import { normalizePlan, PLAN_PARAMETERS, GRANULARITY_RANGE } from '../src/model.
 import { scheduleTasks, orderTasks } from '../src/schedule.js'
 import { renderDocument, renderPreview, humanMinutes } from '../src/render.js'
 import { parseCommandInput, parseSlots, buildInstruction } from '../index.js'
+import { createInboxTask, deriveQuadrant, syncOverviewRecords, listOverviewTasks } from '../src/overview.js'
 
 // ---------- 1. schema 里只出现受支持的 JSON Schema 关键字 ----------
 const ALLOWED = new Set([
@@ -142,5 +143,113 @@ console.log('✓ 粒度区间自洽')
 const ordered = orderTasks(plan.tasks)
 assert.ok(ordered.findIndex(t => t.id === 'T3') > ordered.findIndex(t => t.id === 'T2'))
 console.log('✓ 任务排序尊重依赖')
+
+// ---------- 13. 四象限自动推导 ----------
+const now = Date.parse('2026-12-17T09:00:00+08:00')
+const todayMs = Date.UTC(2026, 11, 17)
+const futureMs = Date.UTC(2026, 11, 20)
+assert.equal(deriveQuadrant({ important: true, date: todayMs, now }), '重要且紧急')
+assert.equal(deriveQuadrant({ important: true, date: futureMs, now }), '重要不紧急')
+assert.equal(deriveQuadrant({ important: false, date: todayMs, now }), '紧急不重要')
+assert.equal(deriveQuadrant({ important: false, date: undefined, now }), '不重要不紧急')
+console.log('✓ 四象限自动推导正确')
+
+// ---------- 14. 一句话录入创建临时任务 ----------
+let createdFields = null
+const fakeClient = {
+  searchRecords: async () => [{ record_id: 'r0', fields: { 任务编号: 'Q7', 任务: '已有任务' } }],
+  batchCreateRecords: async (_app, _table, records) => {
+    createdFields = records[0]
+    return 1
+  },
+}
+const inbox = await createInboxTask(fakeClient, 'app', 'tbl', {
+  title: '写周报',
+  date: '2026-12-17',
+  start: '10:00',
+  priority: 'must',
+}, now)
+assert.equal(inbox.code, 'Q8')
+assert.equal(inbox.quadrant, '重要且紧急')
+assert.equal(createdFields.所属清单, '临时任务')
+assert.equal(createdFields.优先级, '必做')
+assert.equal(createdFields.状态, '未开始')
+assert.equal(createdFields.任务编号, 'Q8')
+assert.equal(createdFields.开始时刻, Date.parse('2026-12-17T10:00:00+08:00'))
+assert.equal(createdFields.结束时刻, Date.parse('2026-12-17T10:30:00+08:00'))
+console.log('✓ 一句话录入字段与编号正确')
+
+// ---------- 15. 大型清单必须明确是否加入四象限 ----------
+const largeRaw = {
+  title: '整本书学习清单',
+  kind: '学习',
+  granularity: '细',
+  tasks: Array.from({ length: 15 }, (_, i) => ({
+    id: `B${i + 1}`,
+    title: `第 ${i + 1} 节`,
+    minutes: 20,
+    priority: 'must',
+  })),
+}
+assert.throws(() => normalizePlan(largeRaw), /大型清单.*四象限/)
+const excludedPlan = normalizePlan({ ...largeRaw, includeInQuadrant: false })
+assert.equal(excludedPlan.plan.includeInQuadrant, false)
+assert.ok(renderPreview(excludedPlan.plan, scheduleTasks(excludedPlan.plan), excludedPlan.warnings).includes('四象限：不加入'))
+const includedPlan = normalizePlan({ ...largeRaw, includeInQuadrant: true })
+assert.equal(includedPlan.plan.includeInQuadrant, true)
+console.log('✓ 大型清单需显式选择是否加入四象限')
+
+// ---------- 16. includeInQuadrant=false 写入总览表，且保留完成留痕 ----------
+const smallRaw = {
+  title: '小清单',
+  kind: '学习',
+  granularity: '细',
+  includeInQuadrant: false,
+  startDate: '2026-12-17',
+  weeks: 1,
+  tasks: [{ id: 'S1', title: '读一节', minutes: 20, priority: 'must' }],
+}
+const smallPlan = normalizePlan(smallRaw).plan
+const smallScheduled = scheduleTasks(smallPlan)
+let syncedRecords = []
+const fakeOverviewClient = {
+  searchRecords: async () => [{
+    record_id: 'old1',
+    fields: {
+      清单ID: '小清单@2026-12-17',
+      任务编号: 'S1',
+      状态: '已完成',
+      完成时间: 123456,
+      原计划日期: '2026-12-16',
+    },
+  }],
+  batchDeleteRecords: async () => 0,
+  batchCreateRecords: async (_app, _table, records) => {
+    syncedRecords = records
+    return records.length
+  },
+}
+await syncOverviewRecords(fakeOverviewClient, 'app', 'tbl', smallPlan, smallScheduled, '小清单@2026-12-17')
+assert.equal(syncedRecords[0]['纳入四象限'], '否')
+assert.equal(syncedRecords[0]['状态'], '已完成')
+assert.equal(syncedRecords[0]['完成时间'], 123456)
+assert.equal(syncedRecords[0]['原计划日期'], '2026-12-16')
+console.log('✓ 不加入四象限标记与完成留痕正确')
+
+const mapped = await listOverviewTasks({
+  searchRecords: async () => [{
+    record_id: 'r1',
+    fields: {
+      任务: '读一节',
+      任务编号: 'T1',
+      状态: '未开始',
+      优先级: '必做',
+      纳入四象限: '否',
+    },
+  }],
+}, 'app', 'tbl')
+assert.equal(mapped[0].inQuadrant, false)
+assert.equal(mapped[0].quadrant, '重要不紧急')
+console.log('✓ 总览任务能正确读取「纳入四象限」标记')
 
 console.log('\n全部通过')

@@ -12,6 +12,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { formatHHMM, parseHHMM } from './model.js'
 
 const FIELD_TYPE = { TEXT: 1, NUMBER: 2, SINGLE_SELECT: 3 }
 
@@ -24,7 +25,7 @@ const TZ_OFFSET_MINUTES = Number(process.env.FEISHU_TZ_OFFSET_MINUTES ?? 480)
 /**
  * 总览表字段定义（顺序即列顺序）。
  *
- * 列顺序要求：状态↔清单ID、优先级↔任务编号 互换。
+ * 列顺序要求：状态↔清单ID、优先级↔任务编号 互换；完成时间↔内容范围 互换。
  * 注意：飞书开放接口无法调整「已存在字段」的元数据顺序，只能通过
  * 「视图 visible_fields」调整显示顺序；这里的顺序只决定新建表时字段的创建顺序。
  */
@@ -32,11 +33,17 @@ const OVERVIEW_FIELDS = [
   { name: '任务', type: FIELD_TYPE.TEXT },
   { name: '所属清单', type: FIELD_TYPE.TEXT },
   { name: '状态', type: FIELD_TYPE.SINGLE_SELECT, property: { options: [{ name: '未开始' }, { name: '进行中' }, { name: '已完成' }] } },
+  { name: '内容范围', type: FIELD_TYPE.TEXT },
   { name: '优先级', type: FIELD_TYPE.SINGLE_SELECT, property: { options: [{ name: '必做' }, { name: '可选' }] } },
+  // 四象限：发布/录入时按优先级与计划日期自动给出初值，拖拽后写回覆盖
+  { name: '象限', type: FIELD_TYPE.SINGLE_SELECT, property: { options: [{ name: '重要且紧急' }, { name: '重要不紧急' }, { name: '紧急不重要' }, { name: '不重要不紧急' }] } },
+  // 清单级开关：大型清单可选择不加入四象限看板
+  { name: '纳入四象限', type: FIELD_TYPE.SINGLE_SELECT, property: { options: [{ name: '是' }, { name: '否' }] } },
   // 日期类型：按天分组/排序用
   { name: '计划日期', type: 5, property: { date_formatter: 'yyyy/MM/dd', auto_fill: false } },
   { name: '耗时(分钟)', type: FIELD_TYPE.NUMBER },
-  { name: '内容范围', type: FIELD_TYPE.TEXT },
+  // 任务完成时写入：用于复盘统计（按日/周/月统计完成量）与已完成清单
+  { name: '完成时间', type: 5, property: { date_formatter: DATETIME_FORMATTER, auto_fill: false } },
   { name: '任务编号', type: FIELD_TYPE.TEXT },
   { name: '清单ID', type: FIELD_TYPE.TEXT },
   { name: '完成标志', type: FIELD_TYPE.TEXT },
@@ -54,17 +61,70 @@ const OVERVIEW_FIELDS = [
   { name: '风险', type: FIELD_TYPE.TEXT },
   // 顺延后记录最初归属日期：统计「本日/本周/本月完成比例」与今日完成情况仍按它算
   { name: '原计划日期', type: FIELD_TYPE.TEXT },
+  // 会话待确认 / 快速录入时保留的补充说明
+  { name: '备注', type: FIELD_TYPE.TEXT },
 ]
 
 export const OVERVIEW_APP_NAME = '任务清单总览'
 /** 历史名称：仍被识别，避免旧表被当成"找不到"而重复新建。 */
 export const OVERVIEW_APP_LEGACY_NAMES = ['00-系列总览']
 export const CALENDAR_VIEW_NAME = '任务日历'
+export const QUADRANT_VIEW_NAME = '四象限'
+export const REVIEW_VIEW_NAME = '复盘'
 export const DASHBOARD_NAME = '完成进度'
 export const STATUS_RING_NAME = '任务进度总览'
+export const QUADRANT_RING_NAME = '象限分布'
+export const REVIEW_RING_NAME = '已完成象限分布'
 
 /** 任务状态取值（与飞书单选选项一致）。 */
 export const STATUS_VALUES = ['未开始', '进行中', '已完成']
+
+/** 四象限取值（与飞书「象限」单选选项一致）。 */
+export const QUADRANT_VALUES = ['重要且紧急', '重要不紧急', '紧急不重要', '不重要不紧急']
+
+/** 快速录入与会话待办默认进入的清单。 */
+export const INBOX_LIST_NAME = '临时任务'
+export const QUADRANT_FIELD = '象限'
+export const IN_QUADRANT_FIELD = '纳入四象限'
+
+/** 当前本地日期 YYYY-MM-DD（与 daily.js 的 localYMD 保持一致）。 */
+export function todayYMD(now = Date.now()) {
+  const date = new Date(Number(now) + TZ_OFFSET_MINUTES * 60_000)
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`
+}
+
+/** 任意毫秒时间戳 → 本地 YYYY-MM-DD。 */
+function millisToYMD(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return ''
+  const date = new Date(value + TZ_OFFSET_MINUTES * 60_000)
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`
+}
+
+/**
+ * 四象限自动判定：必做 = 重要；计划日期 ≤ 今天（或已逾期）= 紧急。
+ * 没有计划日期的任务按不紧急处理。
+ * @returns 中文象限名
+ */
+export function deriveQuadrant({ important, date, now = Date.now() }) {
+  const urgent = typeof date === 'number' && Number.isFinite(date)
+    && millisToYMD(date) !== '' && millisToYMD(date) <= todayYMD(now)
+  if (important && urgent) return '重要且紧急'
+  if (important) return '重要不紧急'
+  if (urgent) return '紧急不重要'
+  return '不重要不紧急'
+}
+
+/** 把任意输入的象限值规范化为 QUADRANT_VALUES 中的值；非法返回空串。 */
+export function normalizeQuadrant(value) {
+  return typeof value === 'string' && QUADRANT_VALUES.includes(value) ? value : ''
+}
+
+/** 按记录里的优先级 / 计划日期推导象限（优先级是中文单选值）。 */
+export function deriveQuadrantFromFields(fields, now = Date.now()) {
+  const important = textOf(fields?.优先级) === '必做'
+  const date = typeof fields?.计划日期 === 'number' ? fields.计划日期 : undefined
+  return deriveQuadrant({ important, date, now })
+}
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -247,8 +307,10 @@ function buildOverviewRecords(plan, scheduled, listId) {
       验收标准: task.acceptance.join('；'),
       风险: task.risks.join('；'),
     }
+    const dayMillis = entry !== undefined && entry.date !== '' ? dateToMillis(entry.date) : undefined
+    fields.象限 = deriveQuadrant({ important: task.priority === 'must', date: dayMillis })
+    fields[IN_QUADRANT_FIELD] = plan.includeInQuadrant === false ? '否' : '是'
     if (entry !== undefined && entry.date !== '') {
-      const dayMillis = dateToMillis(entry.date)
       if (dayMillis !== undefined) fields.计划日期 = dayMillis
       const startMillis = localDateTimeToMillis(entry.date, entry.start)
       const endMillis = localDateTimeToMillis(entry.date, entry.end)
@@ -266,9 +328,20 @@ function buildOverviewRecords(plan, scheduled, listId) {
 export async function syncOverviewRecords(client, appToken, tableId, plan, scheduled, listId) {
   // 幂等：清掉同一份清单的历史记录
   const existing = await client.searchRecords(appToken, tableId)
-  const stale = existing
-    .filter(item => textOf(item.fields?.清单ID) === listId)
-    .map(item => item.record_id)
+  const previous = existing.filter(item => textOf(item.fields?.清单ID) === listId)
+  // 重新发布同一清单时，按任务编号保留完成状态、完成时间、象限与原计划日期，避免完成留痕被重置
+  const carried = new Map()
+  for (const item of previous) {
+    const code = textOf(item.fields?.任务编号)
+    if (code === '') continue
+    const state = textOf(item.fields?.状态)
+    carried.set(code, {
+      status: STATUS_VALUES.includes(state) ? state : '',
+      completedAt: typeof item.fields?.完成时间 === 'number' ? item.fields.完成时间 : undefined,
+      originalDate: textOf(item.fields?.原计划日期),
+    })
+  }
+  const stale = previous.map(item => item.record_id)
   if (stale.length > 0) await client.batchDeleteRecords(appToken, tableId, stale)
 
   // 清掉默认表自带的空白占位行
@@ -279,6 +352,13 @@ export async function syncOverviewRecords(client, appToken, tableId, plan, sched
   if (blanks.length > 0) await client.batchDeleteRecords(appToken, tableId, blanks)
 
   const records = buildOverviewRecords(plan, scheduled, listId)
+  for (const record of records) {
+    const old = carried.get(record.任务编号)
+    if (old === undefined) continue
+    if (old.status !== '') record.状态 = old.status
+    if (old.status === '已完成' && old.completedAt !== undefined) record.完成时间 = old.completedAt
+    if (old.originalDate !== '') record.原计划日期 = old.originalDate
+  }
   return client.batchCreateRecords(appToken, tableId, records)
 }
 
@@ -337,7 +417,7 @@ export async function ensureCalendarView(client, appToken, tableId, viewName = C
 export const GRID_VIEW_NAME = '表格'
 
 /**
- * 校正总览表格视图的列顺序：状态↔清单ID、优先级↔任务编号。
+ * 校正总览表格视图的列顺序：状态↔清单ID、优先级↔任务编号、完成时间↔内容范围。
  * 仅在当前顺序确实与期望不一致时才 PUT，避免每次发布都写一次视图配置。
  */
 export async function ensureOverviewViewOrder(client, appToken, tableId, viewName = GRID_VIEW_NAME) {
@@ -362,6 +442,90 @@ export async function ensureOverviewViewOrder(client, appToken, tableId, viewNam
 }
 
 /**
+ * 飞书端也提供「四象限」看板视图和「复盘」表格视图。
+ * - 四象限：kanban 视图，按「象限」分栏，过滤掉已完成任务
+ * - 复盘：grid 视图，只看已完成任务，按完成时间倒序
+ */
+export async function ensureReviewViews(client, appToken, tableId) {
+  const views = await client.listViews(appToken, tableId)
+  const result = { quadrantCreated: false, reviewCreated: false }
+  const errors = []
+  const failureOf = (error) => (error instanceof Error ? error.message : String(error))
+
+  // 四象限看板
+  let quadrant = views.find(item => item.name === QUADRANT_VIEW_NAME)
+  if (quadrant === undefined) {
+    quadrant = await client.createView(appToken, tableId, { name: QUADRANT_VIEW_NAME, type: 'kanban' })
+    result.quadrantCreated = true
+    await sleep(200)
+  }
+  const quadrantId = quadrant?.id
+  if (typeof quadrantId === 'string' && quadrantId !== '') {
+    try {
+      await client.setViewGroup(appToken, tableId, quadrantId, [{ field: '象限', desc: false }])
+    } catch (error) {
+      errors.push(`四象限分组：${failureOf(error)}`)
+    }
+    try {
+      await client.setViewFilter(appToken, tableId, quadrantId, {
+        logic: 'and',
+        conditions: [
+          ['状态', '!=', '已完成'],
+          [IN_QUADRANT_FIELD, '==', '是'],
+        ],
+      })
+    } catch (error) {
+      errors.push(`四象限筛选：${failureOf(error)}`)
+    }
+    try {
+      await client.setVisibleFields(appToken, tableId, quadrantId, [
+        '任务', '所属清单', '状态', '内容范围', '优先级', '计划日期', '耗时(分钟)', '任务编号',
+      ])
+    } catch (error) {
+      errors.push(`四象限字段：${failureOf(error)}`)
+    }
+  } else {
+    errors.push('四象限视图创建后未返回 view id')
+  }
+
+  // 复盘表格
+  let review = views.find(item => item.name === REVIEW_VIEW_NAME)
+  if (review === undefined) {
+    review = await client.createView(appToken, tableId, { name: REVIEW_VIEW_NAME, type: 'grid' })
+    result.reviewCreated = true
+    await sleep(200)
+  }
+  const reviewId = review?.id
+  if (typeof reviewId === 'string' && reviewId !== '') {
+    try {
+      await client.setViewFilter(appToken, tableId, reviewId, {
+        logic: 'and',
+        conditions: [['状态', '==', '已完成']],
+      })
+    } catch (error) {
+      errors.push(`复盘筛选：${failureOf(error)}`)
+    }
+    try {
+      await client.setViewSort(appToken, tableId, reviewId, [{ field: '完成时间', desc: true }])
+    } catch (error) {
+      errors.push(`复盘排序：${failureOf(error)}`)
+    }
+    try {
+      await client.setVisibleFields(appToken, tableId, reviewId, [
+        '任务', '所属清单', '内容范围', '优先级', '象限', '计划日期', '耗时(分钟)', '完成时间', '任务编号',
+      ])
+    } catch (error) {
+      errors.push(`复盘字段：${failureOf(error)}`)
+    }
+  } else {
+    errors.push('复盘视图创建后未返回 view id')
+  }
+
+  if (errors.length > 0) throw new Error(errors.join('；'))
+  return result
+}
+
+/**
  * 确保仪表盘存在，并补齐「任务进度总览」与每个清单一个环形图。
  * 需要 base:dashboard:create / base:dashboard:read 权限。
  */
@@ -372,6 +536,8 @@ export async function ensureVisuals(client, {
   listNames = [],
   dashboardName = DASHBOARD_NAME,
   statusRingName = STATUS_RING_NAME,
+  quadrantRingName = QUADRANT_RING_NAME,
+  reviewRingName = REVIEW_RING_NAME,
 }) {
   const viewCreated = await ensureCalendarView(client, appToken, tableId)
 
@@ -398,6 +564,38 @@ export async function ensureVisuals(client, {
       },
     })
     created.push(statusRingName)
+    await sleep(150)
+  }
+
+  if (!existing.has(quadrantRingName)) {
+    await client.createDashboardBlock(appToken, dashboardId, {
+      name: quadrantRingName,
+      type: 'ring',
+      data_config: {
+        table_name: tableName,
+        count_all: true,
+        group_by: [{ field_name: '象限', mode: 'integrated' }],
+      },
+    })
+    created.push(quadrantRingName)
+    await sleep(150)
+  }
+
+  if (!existing.has(reviewRingName)) {
+    await client.createDashboardBlock(appToken, dashboardId, {
+      name: reviewRingName,
+      type: 'ring',
+      data_config: {
+        table_name: tableName,
+        count_all: true,
+        group_by: [{ field_name: '象限', mode: 'integrated' }],
+        filter: {
+          conjunction: 'and',
+          conditions: [{ field_name: '状态', operator: 'is', value: '已完成' }],
+        },
+      },
+    })
+    created.push(reviewRingName)
     await sleep(150)
   }
 
@@ -437,15 +635,25 @@ export async function listOverviewTasks(client, appToken, tableId) {
     const title = textOf(fields.任务)
     if (code === '' && title === '') continue
     const status = textOf(fields.状态)
+    const date = typeof fields.计划日期 === 'number' ? fields.计划日期 : null
+    const priority = textOf(fields.优先级)
+    const explicitQuadrant = normalizeQuadrant(textOf(fields.象限))
+    const quadrant = explicitQuadrant !== ''
+      ? explicitQuadrant
+      : deriveQuadrant({ important: priority === '必做', date })
     tasks.push({
       recordId: item.record_id,
       code,
       title,
       list: textOf(fields.所属清单),
+      listId: textOf(fields.清单ID),
       minutes: Number(fields['耗时(分钟)'] ?? 0),
       contentRange: textOf(fields.内容范围),
-      priority: textOf(fields.优先级),
+      priority,
+      quadrant,
+      inQuadrant: textOf(fields.纳入四象限) !== '否',
       status: STATUS_VALUES.includes(status) ? status : '未开始',
+      completedAt: typeof fields.完成时间 === 'number' ? fields.完成时间 : null,
       goal: textOf(fields.完成标志),
       knowledge: textOf(fields.知识点),
       selfTest: textOf(fields.自测题),
@@ -455,10 +663,11 @@ export async function listOverviewTasks(client, appToken, tableId) {
       deliverable: textOf(fields.交付物),
       acceptance: textOf(fields.验收标准),
       risks: textOf(fields.风险),
-      date: typeof fields.计划日期 === 'number' ? fields.计划日期 : null,
+      date,
       originalDate: textOf(fields.原计划日期),
       startAt: typeof fields.开始时刻 === 'number' ? fields.开始时刻 : null,
       endAt: typeof fields.结束时刻 === 'number' ? fields.结束时刻 : null,
+      note: textOf(fields.备注),
     })
   }
   tasks.sort((a, b) => (a.startAt ?? Number.MAX_SAFE_INTEGER) - (b.startAt ?? Number.MAX_SAFE_INTEGER)
@@ -466,8 +675,105 @@ export async function listOverviewTasks(client, appToken, tableId) {
   return tasks
 }
 
-/** 回写单条任务的状态到总览表。 */
-export async function setOverviewTaskStatus(client, appToken, tableId, recordId, status) {
+/**
+ * 回写单条任务的状态到总览表。
+ * 状态变成「已完成」时写入当前时间（完成留痕）；重新打开时清空完成时间。
+ */
+export async function setOverviewTaskStatus(client, appToken, tableId, recordId, status, now = Date.now()) {
   if (!STATUS_VALUES.includes(status)) throw new Error(`非法状态：${String(status)}`)
-  return client.updateRecord(appToken, tableId, recordId, { 状态: status })
+  const fields = status === '已完成'
+    ? { 状态: status, 完成时间: now }
+    : { 状态: status, 完成时间: null }
+  await client.updateRecord(appToken, tableId, recordId, fields)
+  return { completedAt: status === '已完成' ? now : null }
+}
+
+/** 回写单条任务的四象限到总览表。 */
+export async function setOverviewTaskQuadrant(client, appToken, tableId, recordId, quadrant) {
+  const value = normalizeQuadrant(quadrant)
+  if (value === '') throw new Error(`非法象限：${String(quadrant)}`)
+  return client.updateRecord(appToken, tableId, recordId, { [QUADRANT_FIELD]: value })
+}
+
+/**
+ * 在总览表里新建一条「临时任务」任务（一句话录入 / 会话待确认转待办）。
+ * 只写总览表，不新建清单表。
+ */
+export async function createInboxTask(client, appToken, tableId, input, now = Date.now()) {
+  const title = typeof input?.title === 'string' ? input.title.trim() : ''
+  if (title === '') throw new Error('任务标题不能为空')
+
+  const rawPriority = input?.priority
+  const priority = rawPriority === 'must' || rawPriority === '必做'
+    ? '必做'
+    : (rawPriority === 'optional' || rawPriority === '可选' ? '可选' : '可选')
+
+  let dayMillis
+  let date = ''
+  if (typeof input?.date === 'string' && input.date.trim() !== '') {
+    date = input.date.trim()
+    dayMillis = dateToMillis(date)
+    if (dayMillis === undefined) throw new Error(`日期不合法：${date}`)
+  }
+
+  let minutes = Number(input?.minutes)
+  if (!Number.isFinite(minutes) || minutes <= 0) minutes = 30
+  minutes = Math.round(minutes)
+
+  let start = ''
+  let end = ''
+  const startMin = typeof input?.start === 'string' ? parseHHMM(input.start.trim()) : null
+  const endMin = typeof input?.end === 'string' ? parseHHMM(input.end.trim()) : null
+  if (startMin !== null) {
+    start = formatHHMM(startMin)
+    if (endMin !== null && endMin > startMin) {
+      minutes = endMin - startMin
+      end = formatHHMM(endMin)
+    } else {
+      end = formatHHMM(Math.min(startMin + minutes, 23 * 60 + 59))
+    }
+  } else if (endMin !== null) {
+    throw new Error('填写结束时间前需要先填写开始时间')
+  }
+
+  const quadrant = normalizeQuadrant(input?.quadrant)
+    || deriveQuadrant({ important: priority === '必做', date: dayMillis })
+
+  // 编号用 Q 前缀，避免与模型生成的 T1/T2 冲突；取现有最大 Qn + 1。
+  const existing = await listOverviewTasks(client, appToken, tableId)
+  let maxQ = 0
+  for (const task of existing) {
+    const match = /^Q(\d+)$/u.exec(task.code)
+    if (match !== null) maxQ = Math.max(maxQ, Number(match[1]))
+  }
+  const code = `Q${maxQ + 1}`
+  const today = todayYMD(now)
+
+  const fields = {
+    任务: title,
+    所属清单: INBOX_LIST_NAME,
+    清单ID: `${INBOX_LIST_NAME}@${today}`,
+    任务编号: code,
+    '耗时(分钟)': minutes,
+    内容范围: typeof input?.contentRange === 'string' ? input.contentRange.trim() : '',
+    优先级: priority,
+    状态: '未开始',
+    象限: quadrant,
+    [IN_QUADRANT_FIELD]: '是',
+    备注: typeof input?.note === 'string' ? input.note.trim() : '',
+  }
+  if (dayMillis !== undefined) {
+    fields.计划日期 = dayMillis
+    if (start !== '') {
+      const startMillis = localDateTimeToMillis(date, start)
+      if (startMillis !== undefined) fields.开始时刻 = startMillis
+    }
+    if (end !== '') {
+      const endMillis = localDateTimeToMillis(date, end)
+      if (endMillis !== undefined) fields.结束时刻 = endMillis
+    }
+  }
+
+  await client.batchCreateRecords(appToken, tableId, [fields])
+  return { code, quadrant, priority, date, start, end, minutes }
 }

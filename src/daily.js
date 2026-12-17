@@ -170,7 +170,10 @@ export async function applyCheckin(client, { tasks, items, strategy, overview, p
     const task = byId.get(item.recordId)
     if (task === undefined) continue
     if (item.completed === true) {
-      await client.updateRecord(overview.appToken, overview.tableId, item.recordId, { 状态: '已完成' })
+      const fields = { 状态: '已完成' }
+      // 首次标记完成时留痕；已经完成且有时间的不覆盖
+      if (task.status !== '已完成' || typeof task.completedAt !== 'number') fields.完成时间 = Date.now()
+      await client.updateRecord(overview.appToken, overview.tableId, item.recordId, fields)
       continue
     }
     entries.push({
@@ -182,8 +185,8 @@ export async function applyCheckin(client, { tasks, items, strategy, overview, p
       处理方式: strategyLabel,
       记录时间: `${today} ${localHHMM()}`,
     })
-    if (item.reason !== undefined && String(item.reason).trim() !== '') {
-      await client.updateRecord(overview.appToken, overview.tableId, item.recordId, { 状态: '未开始' })
+    if ((item.reason !== undefined && String(item.reason).trim() !== '') || task.status === '已完成') {
+      await client.updateRecord(overview.appToken, overview.tableId, item.recordId, { 状态: '未开始', 完成时间: null })
     }
   }
 

@@ -3,7 +3,8 @@
  *
  * 主区域整页：注册在 `main` 插槽的 key `tasklist` 上；侧边栏入口注册在
  * `sidebar.panellist`（id 必须与 main 的 key 一致，点击由 ui-sidebar 自动 selectPanel）。
- * 数据来自宿主路由 GET /tasklist/api/tasks；勾选状态走 POST /tasklist/api/status 回写飞书。
+ * 数据来自宿主路由 GET /tasklist/api/tasks；状态、象限、一句话录入、会话待办、复习与设置
+ * 走 /tasklist/api 下的对应 POST 接口；会话头部另挂 PendingDock（GET /pending、POST /from-conversation）。
  */
 window.__ModuleLoader__.load({
   id: 'dsh-tasklist',
@@ -23,6 +24,32 @@ window.__ModuleLoader__.load({
       进行中: 'var(--dsw-alias-warning, #d98324)',
       已完成: 'var(--dsw-alias-success, #2ea44f)',
     }
+    const QUADRANT_LIST = [
+      { key: '重要且紧急', desc: '必做 · 今天或已逾期' },
+      { key: '重要不紧急', desc: '必做 · 之后' },
+      { key: '紧急不重要', desc: '可选 · 今天或已逾期' },
+      { key: '不重要不紧急', desc: '可选 · 之后或无日期' },
+    ]
+    const QUADRANT_MARKERS = {
+      紧急重要: '重要且紧急',
+      重要紧急: '重要且紧急',
+      重要且紧急: '重要且紧急',
+      重要: '重要不紧急',
+      紧急: '紧急不重要',
+      一般: '不重要不紧急',
+      不重要不紧急: '不重要不紧急',
+    }
+    const REVIEW_RANGES = [
+      ['today', '今天'],
+      ['week', '本周'],
+      ['month', '本月'],
+      ['all', '全部'],
+    ]
+    const INBOX_LIST = '临时任务'
+    const apiErrorText = (error) => {
+      const message = error?.message ?? String(error)
+      return message.includes('未知接口') ? '宿主尚未加载新版任务清单接口，请先重启 DSH' : message
+    }
 
     const css = {
       head: { display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', borderBottom: '1px solid var(--dsw-alias-border-weak, rgba(255,255,255,.1))' },
@@ -37,6 +64,44 @@ window.__ModuleLoader__.load({
       row: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 8, background: 'var(--dsw-alias-bg-subtle, rgba(255,255,255,.04))', marginBottom: 6 },
       pill: (s) => ({ flex: '0 0 auto', padding: '1px 8px', borderRadius: 999, fontSize: 12, cursor: 'pointer', border: '1px solid currentColor', color: STATUS_COLOR[s] }),
       meta: { opacity: 0.6, fontSize: 12, whiteSpace: 'nowrap' },
+      quadGrid: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10 },
+      quadCell: {
+        minHeight: 150, padding: 10, borderRadius: 10,
+        background: 'var(--dsw-alias-bg-subtle, rgba(255,255,255,.04))',
+        border: '1px dashed var(--dsw-alias-border-weak, rgba(255,255,255,.12))',
+        display: 'flex', flexDirection: 'column', gap: 4,
+      },
+      quadHead: { display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 13, marginBottom: 4 },
+      quadTask: {
+        display: 'flex', alignItems: 'center', gap: 6, padding: '6px 8px', borderRadius: 8,
+        background: 'var(--dsw-alias-bg-base, rgba(0,0,0,.18))', marginBottom: 4, cursor: 'grab',
+      },
+      quickBox: {
+        display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10, padding: 8,
+        borderRadius: 10, border: '1px solid var(--dsw-alias-border-weak, rgba(255,255,255,.12))',
+        background: 'var(--dsw-alias-bg-subtle, rgba(255,255,255,.03))',
+      },
+      quickField: { display: 'flex', alignItems: 'center', gap: 8 },
+      quickInput: {
+        flex: 1, minWidth: 0, padding: '5px 2px', border: 'none', outline: 'none',
+        background: 'transparent', color: 'inherit', fontSize: 13,
+      },
+      quickPreview: {
+        display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 8px',
+        borderRadius: 8, background: 'var(--dsw-alias-bg-accent-weak, rgba(47,111,237,.12))',
+      },
+      smallButton: {
+        padding: '3px 10px', borderRadius: 999, border: '1px solid currentColor', background: 'transparent',
+        color: 'inherit', cursor: 'pointer', fontSize: 12, flex: '0 0 auto',
+      },
+      reviewRow: {
+        display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 8,
+        background: 'var(--dsw-alias-bg-subtle, rgba(255,255,255,.04))', marginBottom: 4,
+      },
+      reviewCard: {
+        padding: 10, borderRadius: 10, background: 'var(--dsw-alias-bg-subtle, rgba(255,255,255,.04))',
+        marginBottom: 10,
+      },
       grid: { display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 6 },
       cell: {
         minHeight: 86, padding: 8, borderRadius: 10,
@@ -82,6 +147,218 @@ window.__ModuleLoader__.load({
       const d = new Date(ms)
       return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
     }
+    const pad2 = (n) => String(n).padStart(2, '0')
+    const localYMDOf = (ms) => {
+      const d = new Date(ms)
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+    }
+    const fmtDateTime = (ms) => `${fmtDay(ms)} ${fmtTime(ms)}`
+    const startOfDayMs = (ms) => {
+      const d = new Date(ms)
+      d.setHours(0, 0, 0, 0)
+      return d.getTime()
+    }
+    const startOfWeekMs = (ms) => {
+      const d = new Date(startOfDayMs(ms))
+      d.setDate(d.getDate() - ((d.getDay() + 6) % 7))
+      return d.getTime()
+    }
+    const startOfMonthMs = (ms) => {
+      const d = new Date(startOfDayMs(ms))
+      d.setDate(1)
+      return d.getTime()
+    }
+    /** 与宿主 deriveQuadrant 保持一致：必做=重要，计划日期≤今天=紧急。 */
+    const deriveQuadrantClient = (priority, date, now = Date.now()) => {
+      const important = priority === '必做' || priority === 'must'
+      const urgent = typeof date === 'string' && date !== '' && date <= localYMDOf(now)
+      if (important && urgent) return '重要且紧急'
+      if (important) return '重要不紧急'
+      if (urgent) return '紧急不重要'
+      return '不重要不紧急'
+    }
+
+    // ---------- 一句话录入解析 ----------
+
+    const WEEKDAY_INDEX = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 7, 天: 7 }
+    const PERIOD_HOUR = { 上午: 9, 中午: 12, 下午: 14, 傍晚: 18, 晚上: 20 }
+
+    function makeLocalDate(year, month, day) {
+      const d = new Date(year, month - 1, day)
+      if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) return null
+      return d
+    }
+    function datePartsOf(d) {
+      return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() }
+    }
+    function parseDateWord(match, now) {
+      const text = match[0]
+      const today = new Date(startOfDayMs(now))
+      if (text === '今天' || text === '今日') return datePartsOf(today)
+      if (text === '明天' || text === '明日') {
+        const d = new Date(today); d.setDate(d.getDate() + 1); return datePartsOf(d)
+      }
+      if (text === '后天') {
+        const d = new Date(today); d.setDate(d.getDate() + 2); return datePartsOf(d)
+      }
+      if (text === '大后天') {
+        const d = new Date(today); d.setDate(d.getDate() + 3); return datePartsOf(d)
+      }
+      const key = match[1] ?? match[2]
+      const index = WEEKDAY_INDEX[key]
+      if (index === undefined) return null
+      const weekStart = new Date(startOfWeekMs(now))
+      let target = new Date(weekStart.getTime())
+      target.setDate(target.getDate() + index - 1 + (text.startsWith('下') ? 7 : 0))
+      if (!text.startsWith('下') && target.getTime() < today.getTime()) {
+        target = new Date(target.getTime()); target.setDate(target.getDate() + 7)
+      }
+      return datePartsOf(target)
+    }
+    function applyPeriod(period, hour) {
+      if (period === '上午') return hour === 12 ? 0 : hour
+      if (period === '中午') return hour < 11 ? hour + 12 : hour
+      if (period === '下午' || period === '傍晚' || period === '晚上') return hour < 12 ? hour + 12 : hour
+      return hour
+    }
+    function parseTimeWord(found) {
+      if (found[6] !== undefined) return { hour: PERIOD_HOUR[found[6]], minute: 0, periodOnly: true }
+      if (found[4] !== undefined) {
+        const hour = Number(found[4])
+        const minute = Number(found[5])
+        if (hour > 23 || minute > 59) return null
+        return { hour, minute }
+      }
+      let hour = Number(found[2])
+      if (hour > 23) return null
+      let minute = 0
+      if (found[3] === '半') minute = 30
+      else if (found[3] !== undefined) minute = Number(found[3].replace('分', ''))
+      if (Number.isNaN(minute) || minute > 59) return null
+      if (found[1] !== undefined) hour = applyPeriod(found[1], hour)
+      return { hour, minute }
+    }
+    function addMinutesToHHMM(hhmm, minutes) {
+      const [h, m] = hhmm.split(':').map(Number)
+      const total = Math.min(h * 60 + m + minutes, 23 * 60 + 59)
+      return `${pad2(Math.floor(total / 60))}:${pad2(total % 60)}`
+    }
+    function parseQuickInput(text, now = Date.now()) {
+      const claims = []
+      const tags = []
+      let priority = '可选'
+      let quadrant = ''
+      function overlaps(start, end) {
+        return claims.some(item => start < item.end && end > item.start)
+      }
+      function claim(start, end, payload) {
+        if (overlaps(start, end)) return false
+        claims.push({ start, end, ...payload })
+        return true
+      }
+      const tagPattern = /#([^\s#]+)/gu
+      let found = tagPattern.exec(text)
+      while (found !== null) {
+        const content = found[1]
+        const start = found.index
+        const end = start + found[0].length
+        if (QUADRANT_MARKERS[content] !== undefined) {
+          if (quadrant === '' && claim(start, end, { kind: 'marker' })) {
+            quadrant = QUADRANT_MARKERS[content]
+          }
+        } else if (content === '必做' || content === '可选') {
+          if (claim(start, end, { kind: 'priority' })) priority = content
+        } else if (claim(start, end, { kind: 'tag' })) {
+          if (!tags.includes(content)) tags.push(content)
+        }
+        found = tagPattern.exec(text)
+      }
+
+      const dateCandidates = []
+      const timeCandidates = []
+      function scan(pattern, collect, build) {
+        pattern.lastIndex = 0
+        let match = pattern.exec(text)
+        while (match !== null) {
+          const start = match.index
+          const end = start + match[0].length
+          if (!overlaps(start, end)) {
+            const value = build(match)
+            if (value !== null) collect.push({ start, end, value, text: match[0] })
+          }
+          match = pattern.exec(text)
+        }
+      }
+      const year = new Date(now).getFullYear()
+      scan(/(\d{4})-(\d{1,2})-(\d{1,2})/g, dateCandidates, m => {
+        const d = makeLocalDate(Number(m[1]), Number(m[2]), Number(m[3]))
+        return d === null ? null : datePartsOf(d)
+      })
+      scan(/(\d{1,2})月(\d{1,2})日?/g, dateCandidates, m => {
+        const d = makeLocalDate(year, Number(m[1]), Number(m[2]))
+        return d === null ? null : datePartsOf(d)
+      })
+      scan(/(\d{1,2})\/(\d{1,2})/g, dateCandidates, m => {
+        const d = makeLocalDate(year, Number(m[1]), Number(m[2]))
+        return d === null ? null : datePartsOf(d)
+      })
+      scan(/(\d{1,2})-(\d{1,2})/g, dateCandidates, m => {
+        const d = makeLocalDate(year, Number(m[1]), Number(m[2]))
+        return d === null ? null : datePartsOf(d)
+      })
+      scan(/大后天|后天|明天|明日|今天|今日|下(?:周|星期|礼拜)([一二三四五六日天])|(?:周|星期|礼拜)([一二三四五六日天])/g,
+        dateCandidates, m => parseDateWord(m, now))
+      scan(/(上午|中午|下午|傍晚|晚上)?(\d{1,2})点(半|\d{1,2}分?)?|(\d{1,2}):(\d{2})|(上午|中午|下午|傍晚|晚上)/g,
+        timeCandidates, m => parseTimeWord(m))
+
+      dateCandidates.sort((a, b) => a.start - b.start)
+      timeCandidates.sort((a, b) => a.start - b.start)
+      const notes = []
+      if (dateCandidates.length > 1 || timeCandidates.length > 1) notes.push('已取第一个时间')
+      const acceptedDate = dateCandidates.length > 0 ? dateCandidates[0] : null
+      const acceptedTime = timeCandidates.length > 0 ? timeCandidates[0] : null
+      if (acceptedDate === null && acceptedTime === null) notes.push('未识别日期时间')
+      else {
+        if (acceptedDate !== null) claims.push({ start: acceptedDate.start, end: acceptedDate.end, kind: 'date' })
+        if (acceptedTime !== null) claims.push({ start: acceptedTime.start, end: acceptedTime.end, kind: 'time' })
+      }
+
+      let date = ''
+      let start = ''
+      if (acceptedDate !== null) {
+        date = `${acceptedDate.value.year}-${pad2(acceptedDate.value.month)}-${pad2(acceptedDate.value.day)}`
+        if (acceptedTime !== null) start = `${pad2(acceptedTime.value.hour)}:${pad2(acceptedTime.value.minute)}`
+      } else if (acceptedTime !== null) {
+        const nowDate = new Date(now)
+        const candidate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(),
+          acceptedTime.value.hour, acceptedTime.value.minute)
+        const base = candidate.getTime() <= now ? new Date(candidate.getTime() + 86_400_000) : candidate
+        date = `${base.getFullYear()}-${pad2(base.getMonth() + 1)}-${pad2(base.getDate())}`
+        start = `${pad2(acceptedTime.value.hour)}:${pad2(acceptedTime.value.minute)}`
+      }
+      const end = start === '' ? '' : addMinutesToHHMM(start, 30)
+
+      claims.sort((a, b) => a.start - b.start)
+      let title = ''
+      let cursor = 0
+      for (const item of claims) {
+        title += text.slice(cursor, item.start)
+        cursor = item.end
+      }
+      title += text.slice(cursor)
+      title = title.replace(/\s+/g, ' ').trim()
+      return {
+        title,
+        date,
+        start,
+        end,
+        priority,
+        quadrant,
+        derivedQuadrant: deriveQuadrantClient(priority, date, now),
+        tags,
+        notes,
+      }
+    }
 
     /** 取 remote.credentials，拿不到返回 undefined（不抛错，避免整个面板崩掉）。 */
     function remoteCredentials(ctx) {
@@ -110,6 +387,8 @@ window.__ModuleLoader__.load({
       const [stats, setStats] = useState(null)
       const [modelState, setModelState] = useState({ loaded: false, models: [], selected: null, open: false })
       const [detail, setDetail] = useState(null)
+      const [reviewRange, setReviewRange] = useState('week')
+      const [quick, setQuick] = useState({ text: '', preview: null, message: '', busy: false })
       const [settings, setSettings] = useState({ open: false, appId: '', appSecret: '', folderToken: '', webBase: '', notifyTime: '22:00', chatId: '', info: null, message: '' })
       const todayKey = fmtDay(Date.now())
 
@@ -176,10 +455,13 @@ window.__ModuleLoader__.load({
 
       const setStatus = useCallback(async (task) => {
         const next = STATUS[(STATUS.indexOf(task.status) + 1) % STATUS.length]
+        const nextCompletedAt = next === '已完成' ? (task.completedAt ?? Date.now()) : null
         // 先乐观更新，失败再回滚
         setState((prev) => ({
           ...prev,
-          tasks: prev.tasks.map((item) => (item.recordId === task.recordId ? { ...item, status: next } : item)),
+          tasks: prev.tasks.map((item) => (item.recordId === task.recordId
+            ? { ...item, status: next, completedAt: nextCompletedAt }
+            : item)),
         }))
         try {
           const response = await fetch(`${API}/status`, {
@@ -189,14 +471,85 @@ window.__ModuleLoader__.load({
           })
           const payload = await response.json()
           if (payload.ok !== true) throw new Error(payload.error ?? '回写失败')
+          const completedAt = typeof payload.completedAt === 'number' ? payload.completedAt : null
+          setState((prev) => ({
+            ...prev,
+            tasks: prev.tasks.map((item) => (item.recordId === task.recordId
+              ? { ...item, status: next, completedAt }
+              : item)),
+          }))
         } catch (error) {
           setState((prev) => ({
             ...prev,
             error: error.message ?? String(error),
-            tasks: prev.tasks.map((item) => (item.recordId === task.recordId ? { ...item, status: task.status } : item)),
+            tasks: prev.tasks.map((item) => (item.recordId === task.recordId
+              ? { ...item, status: task.status, completedAt: task.completedAt ?? null }
+              : item)),
           }))
         }
       }, [])
+
+      const setQuadrant = useCallback(async (task, quadrant) => {
+        if (task.quadrant === quadrant) return
+        const previous = task.quadrant
+        setState((prev) => ({
+          ...prev,
+          tasks: prev.tasks.map((item) => (item.recordId === task.recordId ? { ...item, quadrant } : item)),
+        }))
+        try {
+          const response = await fetch(`${API}/quadrant`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ recordId: task.recordId, quadrant }),
+          })
+          const payload = await response.json()
+          if (payload.ok !== true) throw new Error(payload.error ?? '象限回写失败')
+        } catch (error) {
+          setState((prev) => ({
+            ...prev,
+            error: apiErrorText(error),
+            tasks: prev.tasks.map((item) => (item.recordId === task.recordId ? { ...item, quadrant: previous } : item)),
+          }))
+        }
+      }, [])
+
+      const onQuickText = useCallback((value) => {
+        setQuick((prev) => {
+          if (value.trim() === '') return { ...prev, text: value, preview: null, message: '' }
+          return { ...prev, text: value, preview: parseQuickInput(value, Date.now()), message: '' }
+        })
+      }, [])
+
+      const confirmQuick = useCallback(async () => {
+        const preview = quick.preview
+        if (preview === null || preview.title.trim() === '') {
+          setQuick((prev) => ({ ...prev, message: '请输入任务标题' }))
+          return
+        }
+        setQuick((prev) => ({ ...prev, busy: true, message: '' }))
+        try {
+          const response = await fetch(`${API}/quick-add`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: preview.title,
+              date: preview.date,
+              start: preview.start,
+              end: preview.end,
+              priority: preview.priority,
+              quadrant: preview.quadrant,
+              minutes: 30,
+              note: preview.tags.length > 0 ? preview.tags.map(tag => `#${tag}`).join(' ') : '',
+            }),
+          })
+          const payload = await response.json()
+          if (payload.ok !== true) throw new Error(payload.error ?? '添加失败')
+          setQuick({ text: '', preview: null, message: `已加入「${INBOX_LIST}」：${payload.code}`, busy: false })
+          await load()
+        } catch (error) {
+          setQuick((prev) => ({ ...prev, busy: false, message: apiErrorText(error) }))
+        }
+      }, [quick.preview, load])
 
       const workspaces = props?.useWorkspaces ? props.useWorkspaces((s) => s.items ?? []) : []
 
@@ -499,7 +852,7 @@ window.__ModuleLoader__.load({
                 placeholder: '未完成的原因（例如：时间不够 / 太难）',
                 value: d.reason,
                 onChange: (event) => setDecision(task, { reason: event.target.value }),
-                style: { width: '100%', padding: '5px 8px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-weak, rgba(255,255,255,.12))', background: 'transparent', color: 'inherit' },
+                style: { width: '100%', boxSizing: 'border-box', padding: '5px 8px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-weak, rgba(255,255,255,.12))', background: 'transparent', color: 'inherit' },
               }),
             )
           }),
@@ -526,12 +879,182 @@ window.__ModuleLoader__.load({
         )
       }
 
+      const renderQuickAdd = () => {
+        const preview = quick.preview
+        return h('div', { style: css.quickBox },
+          h('div', { style: css.quickField },
+            h('input', {
+              type: 'text',
+              value: quick.text,
+              placeholder: '一句话添加，如：明天下午交报告 #重要 #必做',
+              style: css.quickInput,
+              onChange: (event) => onQuickText(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Enter' && preview !== null && preview.title.trim() !== '') {
+                  event.preventDefault()
+                  void confirmQuick()
+                }
+              },
+            }),
+            h('span', { style: css.meta }, `进入「${INBOX_LIST}」`),
+          ),
+          preview === null ? null : h('div', { style: css.quickPreview },
+            h('span', { style: { fontWeight: 600 } }, preview.title === '' ? '（标题为空）' : preview.title),
+            h('span', { style: css.meta }, [
+              preview.date === '' ? '未识别日期' : preview.date,
+              preview.start === '' ? '' : `${preview.start}-${preview.end}`,
+              preview.priority,
+              preview.quadrant === '' ? `自动象限：${preview.derivedQuadrant}` : `象限：${preview.quadrant}`,
+            ].filter(Boolean).join(' · ')),
+            h('span', { style: { flex: 1 } }),
+            h('button', {
+              type: 'button',
+              style: css.smallButton,
+              onClick: () => setQuick({ text: '', preview: null, message: '', busy: false }),
+            }, '取消'),
+            h('button', {
+              type: 'button',
+              style: { ...css.smallButton, fontWeight: 600 },
+              disabled: quick.busy || preview.title.trim() === '',
+              onClick: () => void confirmQuick(),
+            }, quick.busy ? '添加中…' : '确认添加'),
+          ),
+          quick.message !== '' ? h('div', { style: { fontSize: 12, opacity: 0.75 } }, quick.message) : null,
+        )
+      }
+
+      const renderQuadrant = () => {
+        const excludedCount = state.tasks.filter((task) => task.inQuadrant === false).length
+        const openTasks = state.tasks.filter((task) => task.inQuadrant !== false && task.status !== '已完成')
+        return h('div', null,
+          renderQuickAdd(),
+          h('div', { style: { fontSize: 12, opacity: 0.6, marginBottom: 8 } },
+            '拖动卡片可切换象限，改动会写回飞书总览表的「象限」列；在飞书里改这一列也会同步到这里。'),
+          excludedCount > 0
+            ? h('div', { style: { fontSize: 11.5, opacity: 0.5, marginBottom: 8 } },
+                `已隐藏 ${excludedCount} 项「未纳入四象限」的任务（可在飞书总览表「纳入四象限」列调整）。`)
+            : null,
+          h('div', { style: css.quadGrid },
+            ...QUADRANT_LIST.map((quad) => {
+              const items = openTasks.filter((task) => task.quadrant === quad.key)
+              return h('div', {
+                key: quad.key,
+                style: css.quadCell,
+                onDragOver: (event) => event.preventDefault(),
+                onDrop: (event) => {
+                  event.preventDefault()
+                  const id = event.dataTransfer.getData('text/plain')
+                  const task = state.tasks.find((item) => item.recordId === id)
+                  if (task !== undefined) void setQuadrant(task, quad.key)
+                },
+              },
+                h('div', { style: css.quadHead },
+                  h('span', null, quad.key),
+                  h('span', { style: { opacity: 0.55, fontWeight: 400, fontSize: 12 } }, `${items.length} 项 · ${quad.desc}`),
+                ),
+                items.length === 0
+                  ? h('div', { style: { opacity: 0.5, fontSize: 12, padding: '8px 0' } }, '暂无任务')
+                  : null,
+                ...items.map((task) => h('div', {
+                  key: task.recordId,
+                  draggable: true,
+                  style: css.quadTask,
+                  onDragStart: (event) => {
+                    event.dataTransfer.setData('text/plain', task.recordId)
+                    event.dataTransfer.effectAllowed = 'move'
+                  },
+                  onClick: () => setDetail(task),
+                },
+                  h('span', { style: { flex: '0 0 auto', opacity: 0.55, fontSize: 12 } }, task.code),
+                  h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, task.title),
+                  task.contentRange !== '' && task.contentRange !== undefined
+                    ? h('span', { style: { ...css.meta, flex: '0 0 auto', maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis' } }, task.contentRange)
+                    : null,
+                  h('span', { style: css.meta }, task.date === null ? '未排期' : fmtDay(task.date).slice(5)),
+                ))
+              )
+            }),
+          ),
+        )
+      }
+
+      const renderReview = () => {
+        const now = Date.now()
+        const todayStr = fmtDay(now)
+        const fromMs = reviewRange === 'today'
+          ? startOfDayMs(now)
+          : reviewRange === 'week'
+            ? startOfWeekMs(now)
+            : reviewRange === 'month' ? startOfMonthMs(now) : 0
+        const fromYMD = localYMDOf(fromMs)
+        const dayOf = (task) => (task.originalDate !== '' && task.originalDate !== undefined
+          ? task.originalDate
+          : (task.date === null ? '' : fmtDay(task.date)))
+        const planned = state.tasks.filter((task) => {
+          if (reviewRange === 'all') return true
+          const ymd = dayOf(task)
+          return ymd !== '' && ymd >= fromYMD && ymd <= todayStr
+        })
+        const completed = state.tasks.filter((task) => {
+          if (task.status !== '已完成') return false
+          if (reviewRange === 'all') return true
+          return typeof task.completedAt === 'number' && task.completedAt >= fromMs && task.completedAt <= now
+        }).sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))
+        const donePlanned = planned.filter((task) => task.status === '已完成').length
+        const rate = planned.length === 0 ? null : Math.round((donePlanned / planned.length) * 100)
+        const quadrantRows = QUADRANT_LIST.map((quad) => {
+          const items = planned.filter((task) => task.quadrant === quad.key)
+          const done = items.filter((task) => task.status === '已完成').length
+          return { key: quad.key, total: items.length, done }
+        })
+        return h('div', null,
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' } },
+            h('strong', null, '复盘统计'),
+            h('span', { style: { flex: 1 } }),
+            ...REVIEW_RANGES.map(([key, label]) => h('span', {
+              key,
+              style: css.tab(reviewRange === key),
+              onClick: () => setReviewRange(key),
+            }, label)),
+          ),
+          h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 12 } },
+            [['期内完成', String(completed.length)], ['期内计划', String(planned.length)], ['计划完成率', rate === null ? '—' : `${rate}%`]]
+              .map(([label, value]) => h('div', { key: label, style: { ...css.reviewCard, flex: '1 1 120px', marginBottom: 0 } },
+                h('div', { style: { fontSize: 12, opacity: 0.6 } }, label),
+                h('strong', { style: { fontSize: 28 } }, value),
+              )),
+          ),
+          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, marginBottom: 12 } },
+            ...quadrantRows.map((row) => h('div', { key: row.key, style: css.reviewRow },
+              h('span', { style: { flex: 1 } }, row.key),
+              h('span', { style: { opacity: 0.6, fontSize: 12 } }, `${row.done}/${row.total}`),
+              h('strong', null, row.total === 0 ? '—' : `${Math.round((row.done / row.total) * 100)}%`),
+            )),
+          ),
+          h('div', { style: { fontWeight: 600, marginBottom: 6 } }, `已完成清单（${completed.length}）`),
+          completed.length === 0
+            ? h('div', { style: { opacity: 0.6 } }, '该时段还没有已完成的任务')
+            : completed.map((task) => h('div', {
+                key: task.recordId,
+                style: { ...css.reviewRow, cursor: 'pointer' },
+                onClick: () => setDetail(task),
+              },
+                h('span', { style: css.meta }, task.code),
+                h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, task.title),
+                h('span', { style: css.meta }, task.quadrant),
+                h('span', { style: css.meta }, task.completedAt === null ? '完成时间未知' : fmtDateTime(task.completedAt)),
+              )),
+        )
+      }
+
       return h('div', { style: css.page },
         h('div', { style: css.head },
           h('strong', { style: { marginRight: 4 } }, '任务清单'),
           h('span', { style: css.tab(tab === 'list'), onClick: () => setTab('list') }, '清单'),
+          h('span', { style: css.tab(tab === 'quad'), onClick: () => setTab('quad') }, '四象限'),
           h('span', { style: css.tab(tab === 'cal'), onClick: () => setTab('cal') }, '日历'),
           h('span', { style: css.tab(tab === 'progress'), onClick: () => setTab('progress') }, '完成进度'),
+          h('span', { style: css.tab(tab === 'review'), onClick: () => setTab('review') }, '复盘'),
           h('span', { style: { flex: 1 } }),
           h('span', {
             style: { ...css.tab(false), opacity: 0.9 },
@@ -563,7 +1086,9 @@ window.__ModuleLoader__.load({
             : null,
 
           tab === 'list'
-            ? byList.map(([list, tasks]) => h('div', { key: list, style: css.list },
+            ? h('div', null,
+                renderQuickAdd(),
+                ...byList.map(([list, tasks]) => h('div', { key: list, style: css.list },
                 h('div', { style: css.listHead }, `${list}（${tasks.length}）`),
                 tasks.map((task) => h('div', {
                   key: task.recordId,
@@ -582,8 +1107,12 @@ window.__ModuleLoader__.load({
                     ? h('span', { style: { ...css.pill('进行中'), flex: '0 0 auto' }, title: '和模型开始复习这一节', onClick: (event) => { event.stopPropagation(); void review(task) } }, '复习')
                     : null,
                 )),
-              ))
-            : tab === 'progress'
+              )))
+            : tab === 'quad'
+              ? renderQuadrant()
+              : tab === 'review'
+                ? renderReview()
+                : tab === 'progress'
               ? h('div', null,
                   h('div', { style: { fontWeight: 600, marginBottom: 10 } }, '完成进度'),
                   renderProgress(),
@@ -671,7 +1200,7 @@ window.__ModuleLoader__.load({
                 value: settings[field],
                 placeholder,
                 autoComplete: 'off',
-                style: { width: '100%', padding: '6px 8px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-weak, rgba(255,255,255,.15))', background: 'transparent', color: 'inherit' },
+                style: { width: '100%', boxSizing: 'border-box', padding: '6px 8px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-weak, rgba(255,255,255,.15))', background: 'transparent', color: 'inherit' },
                 onChange: (event) => setSettings((prev) => ({ ...prev, [field]: event.target.value })),
               }),
             )),
@@ -690,22 +1219,31 @@ window.__ModuleLoader__.load({
               h('strong', { style: { flex: 1, fontSize: 15 } }, detail.title),
               h('span', { style: css.tab(false), onClick: () => setDetail(null) }, '关闭'),
             ),
-            h('div', { style: { opacity: 0.65, marginBottom: 8 } }, `${detail.code} · ${detail.list}`),
             ...[
+              ['所属清单', detail.list],
               ['状态', detail.status],
-              ['优先级', detail.priority],
-              ['耗时', `${detail.minutes} 分钟`],
-              ['计划时间', detail.startAt === null ? '待排期' : `${fmtDay(detail.startAt)} ${fmtTime(detail.startAt)}${detail.endAt === null ? '' : `-${fmtTime(detail.endAt)}`}`],
               ['内容范围', detail.contentRange],
+              ['优先级', detail.priority],
+              ['象限', detail.quadrant],
+              ['纳入四象限', detail.inQuadrant === false ? '否' : '是'],
+              ['计划日期', detail.date === null ? '' : fmtDay(detail.date)],
+              ['耗时(分钟)', String(detail.minutes ?? '')],
+              ['完成时间', typeof detail.completedAt === 'number' ? fmtDateTime(detail.completedAt) : ''],
+              ['任务编号', detail.code],
+              ['清单ID', detail.listId],
               ['完成标志', detail.goal],
-              ['依赖', detail.dependsOn],
+              ['开始时刻', detail.startAt === null ? '' : fmtTime(detail.startAt)],
+              ['结束时刻', detail.endAt === null ? '' : fmtTime(detail.endAt)],
               ['知识点', detail.knowledge],
               ['自测题', detail.selfTest],
+              ['依赖', detail.dependsOn],
               ['执行步骤', detail.steps],
               ['复习节点', detail.review],
               ['交付物', detail.deliverable],
               ['验收标准', detail.acceptance],
               ['风险', detail.risks],
+              ['原计划日期', detail.originalDate],
+              ['备注', detail.note],
             ].filter(([, value]) => value !== '' && value !== undefined && value !== null)
               .map(([label, value]) => h('div', { key: label, style: css.detailRow },
                 h('span', { style: css.detailLabel }, label),
@@ -713,6 +1251,104 @@ window.__ModuleLoader__.load({
               )),
           ),
         ),
+      )
+    }
+
+    /** 会话头部动作：把会话里的提问 / 审批转成任务。 */
+    function PendingDock(props) {
+      const [pending, setPending] = useState([])
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const [message, setMessage] = useState('')
+      const sessionId = typeof props?.sessionId === 'string' && props.sessionId !== ''
+        ? props.sessionId
+        : (typeof props?.session?.id === 'string' ? props.session.id : '')
+
+      useEffect(() => {
+        if (sessionId === '') return undefined
+        let stopped = false
+        async function loadPending() {
+          try {
+            const response = await fetch(`${API}/pending?sessionId=${encodeURIComponent(sessionId)}`)
+            const payload = await response.json()
+            if (stopped) return
+            if (payload.ok !== true) {
+              const message = String(payload.error ?? '读取待确认事项失败')
+              // 宿主还未加载新版接口（例如刚更新客户端代码但尚未重启）时静默跳过
+              if (response.status === 404 || message.includes('未知接口')) {
+                setPending([])
+                setError('')
+                return
+              }
+              throw new Error(message)
+            }
+            setPending(Array.isArray(payload.items) ? payload.items : [])
+            setError('')
+          } catch (loadError) {
+            if (!stopped) setError(loadError.message ?? String(loadError))
+          }
+        }
+        void loadPending()
+        // 提问可能在几秒内就被回答；轮询间隔太长会让提示条只在回答后「闪一下」
+        const timer = setInterval(() => { void loadPending() }, 500)
+        return () => {
+          stopped = true
+          clearInterval(timer)
+        }
+      }, [sessionId])
+
+      const addAll = async () => {
+        setBusy(true)
+        setError('')
+        try {
+          const codes = []
+          for (const entry of pending) {
+            const response = await fetch(`${API}/from-conversation`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                sessionId,
+                entryId: entry.entryId,
+                entryType: entry.entryType,
+                title: entry.title,
+                description: entry.description,
+              }),
+            })
+            const payload = await response.json()
+            if (payload.ok !== true) throw new Error(payload.error ?? '加入失败')
+            codes.push(payload.code)
+          }
+          setPending([])
+          setMessage(`已加入「${INBOX_LIST}」：${codes.join('、')}`)
+          setTimeout(() => setMessage(''), 6000)
+        } catch (addError) {
+          setError(addError.message ?? String(addError))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      if (pending.length === 0) {
+        if (message === '' && error === '') return null
+        return h('span', {
+          style: { fontSize: 11.5, opacity: 0.75, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 220 },
+          title: error !== '' ? error : message,
+        }, error !== '' ? error : message)
+      }
+
+      return h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 } },
+        h('span', {
+          style: { fontSize: 11.5, opacity: 0.78, whiteSpace: 'nowrap' },
+          title: pending.map(item => item.title).filter(Boolean).join('；'),
+        }, `待确认 ${pending.length}`),
+        error !== '' ? h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-danger, #e5534b)' }, title: error }, '失败') : null,
+        h('button', {
+          type: 'button',
+          style: { ...css.smallButton, fontWeight: 600, fontSize: 11.5, padding: '2px 8px' },
+          disabled: busy,
+          title: pending.map(item => item.title).filter(Boolean).join('；'),
+          onClick: () => void addAll(),
+        }, busy ? '加入中…' : `加入${INBOX_LIST}`),
       )
     }
 
@@ -748,6 +1384,18 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
           { name: 'sidebar.panellist', id: 'tasklist', order: 40, label: '任务清单' },
           TasklistIcon,
+        ))
+        // 待确认事项（提问 / 审批）一键加入任务清单。
+        // 注意：提问/审批进行中时，DSH 会用提问面板替换整个 composer，conversation.input.dock
+        // 不再渲染；因此入口放在会话头部工具栏，保证提问等待期间始终可见。
+        ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register(
+          {
+            name: 'conversation.session.header.utilities',
+            id: 'tasklist-pending',
+            order: 60,
+            inject: (sessionId) => ({ sessionId }),
+          },
+          PendingDock,
         ))
       },
     }

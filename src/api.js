@@ -24,7 +24,8 @@ import {
   localYMD,
   summarizeProcrastinations,
 } from './daily.js'
-import { listOverviewTasks, loadOverviewState, setOverviewTaskStatus } from './overview.js'
+import { listOverviewTasks, loadOverviewState, setOverviewTaskQuadrant, setOverviewTaskStatus, createInboxTask } from './overview.js'
+import { getAddedSource, getPending, listPending, markPendingPoll, pendingDebug, rememberAddedSource, removePending } from './pending.js'
 
 const PREFIX = '/tasklist/api/'
 
@@ -241,9 +242,142 @@ export function createApiHandler(hostCtx) {
           writeJson(res, 400, { ok: false, error: '缺少 recordId' })
           return
         }
-        await withOverview(hostCtx, (client, state) =>
+        const result = await withOverview(hostCtx, (client, state) =>
           setOverviewTaskStatus(client, state.appToken, state.tableId, recordId, status))
-        writeJson(res, 200, { ok: true, recordId, status })
+        writeJson(res, 200, { ok: true, recordId, status, ...result })
+        return
+      }
+
+      if (method === 'quadrant') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        const contentType = String(req.headers['content-type'] ?? '')
+        if (!contentType.includes('application/json')) {
+          writeJson(res, 415, { ok: false, error: '需要 application/json' })
+          return
+        }
+        const body = await readJsonBody(req)
+        const recordId = typeof body.recordId === 'string' ? body.recordId : ''
+        const quadrant = typeof body.quadrant === 'string' ? body.quadrant : ''
+        if (recordId === '') {
+          writeJson(res, 400, { ok: false, error: '缺少 recordId' })
+          return
+        }
+        if (quadrant === '') {
+          writeJson(res, 400, { ok: false, error: '缺少 quadrant' })
+          return
+        }
+        await withOverview(hostCtx, (client, state) =>
+          setOverviewTaskQuadrant(client, state.appToken, state.tableId, recordId, quadrant))
+        writeJson(res, 200, { ok: true, recordId, quadrant })
+        return
+      }
+
+      if (method === 'quick-add') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        const contentType = String(req.headers['content-type'] ?? '')
+        if (!contentType.includes('application/json')) {
+          writeJson(res, 415, { ok: false, error: '需要 application/json' })
+          return
+        }
+        const body = await readJsonBody(req)
+        const result = await withOverview(hostCtx, (client, state) =>
+          createInboxTask(client, state.appToken, state.tableId, {
+            title: body.title,
+            date: body.date,
+            start: body.start,
+            end: body.end,
+            priority: body.priority,
+            quadrant: body.quadrant,
+            minutes: body.minutes,
+            note: body.note,
+            contentRange: body.contentRange,
+          }))
+        writeJson(res, 200, { ok: true, ...result })
+        return
+      }
+
+      if (method === 'pending') {
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { ok: false, error: '仅支持 GET' })
+          return
+        }
+        const url = new URL(req.url ?? '/', 'http://dsh.internal')
+        const sessionId = url.searchParams.get('sessionId') ?? ''
+        if (sessionId === '') {
+          writeJson(res, 400, { ok: false, error: '缺少 sessionId' })
+          return
+        }
+        const items = listPending(sessionId)
+        markPendingPoll(sessionId, items.length)
+        writeJson(res, 200, { ok: true, items })
+        return
+      }
+
+      if (method === 'pending-debug') {
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { ok: false, error: '仅支持 GET' })
+          return
+        }
+        writeJson(res, 200, {
+          ok: true,
+          hasOn: typeof hostCtx?.on === 'function',
+          debug: pendingDebug(),
+        })
+        return
+      }
+
+      if (method === 'from-conversation') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        const contentType = String(req.headers['content-type'] ?? '')
+        if (!contentType.includes('application/json')) {
+          writeJson(res, 415, { ok: false, error: '需要 application/json' })
+          return
+        }
+        const body = await readJsonBody(req)
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+        const entryId = typeof body.entryId === 'string' ? body.entryId : ''
+        const entryType = body.entryType === 'approval' ? 'approval' : (body.entryType === 'question' ? 'question' : '')
+        if (sessionId === '' || entryId === '' || entryType === '') {
+          writeJson(res, 400, { ok: false, error: '缺少 sessionId / entryId / entryType' })
+          return
+        }
+        const previous = getAddedSource(sessionId, entryType, entryId)
+        if (previous !== null) {
+          writeJson(res, 200, { ok: true, ...previous, existing: true })
+          return
+        }
+        const pending = getPending(sessionId, entryType, entryId)
+        const title = typeof pending?.title === 'string' && pending.title !== ''
+          ? pending.title
+          : (typeof body.title === 'string' ? body.title : '')
+        const description = typeof pending?.description === 'string'
+          ? pending.description
+          : (typeof body.description === 'string' ? body.description : '')
+        if (title === '') {
+          writeJson(res, 404, { ok: false, error: '该待确认事项已失效，请刷新后重试' })
+          return
+        }
+        const result = await withOverview(hostCtx, (client, state) =>
+          createInboxTask(client, state.appToken, state.tableId, {
+            title,
+            description,
+            note: description,
+            date: localYMD(),
+            priority: '必做',
+            quadrant: typeof body.quadrant === 'string' ? body.quadrant : '',
+          }))
+        rememberAddedSource(sessionId, entryType, entryId, { code: result.code, quadrant: result.quadrant })
+        removePending(sessionId, entryType, entryId)
+        writeJson(res, 200, { ok: true, ...result })
         return
       }
 

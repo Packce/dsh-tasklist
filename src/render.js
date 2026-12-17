@@ -59,6 +59,7 @@ export function renderDocument(plan, scheduled, warnings = []) {
     meta.push(`**可用时段**：${plan.weeklySlots.map(slot => `${slot.day} ${slot.start}-${slot.end}`).join('；')}`)
   }
   if (plan.source !== '') meta.push(`**资料来源**：${plan.source}`)
+  meta.push(`**四象限**：${plan.includeInQuadrant === false ? '不加入' : '加入'}`)
   lines.push(meta.join('  \n'))
   lines.push('')
 
@@ -173,7 +174,7 @@ export function renderPreview(plan, scheduled, warnings = []) {
 
   lines.push(`## ${plan.title}`)
   lines.push('')
-  lines.push(`${plan.kind}清单 · ${plan.granularity}粒度 · ${tasks.length} 项任务（必做 ${mustCount}） · 合计 ${humanMinutes(totalMinutes)}`)
+  lines.push(`${plan.kind}清单 · ${plan.granularity}粒度 · ${tasks.length} 项任务（必做 ${mustCount}） · 合计 ${humanMinutes(totalMinutes)} · 四象限：${plan.includeInQuadrant === false ? '不加入' : '加入'}`)
   if (plan.startDate !== '') lines.push(`起始日期 ${plan.startDate}`)
   lines.push('')
   lines.push('| 编号 | 任务 | 内容范围 | 耗时 | 优先级 | 依赖 | 计划时间 |')

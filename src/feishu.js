@@ -328,6 +328,30 @@ export class FeishuClient {
     )
   }
 
+  /** 设置视图的筛选条件（base v3 filter 子路由，logic + conditions）。 */
+  async setViewFilter(appToken, tableId, viewId, filter) {
+    return this.request(
+      `/open-apis/base/v3/bases/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/views/${encodeURIComponent(viewId)}/filter`,
+      { method: 'PUT', body: filter },
+    )
+  }
+
+  /** 设置视图的分组（base v3 group 子路由，kanban/grid/gantt 可用）。 */
+  async setViewGroup(appToken, tableId, viewId, groupConfig) {
+    return this.request(
+      `/open-apis/base/v3/bases/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/views/${encodeURIComponent(viewId)}/group`,
+      { method: 'PUT', body: { group_config: groupConfig } },
+    )
+  }
+
+  /** 设置视图的排序（base v3 sort 子路由，数组顺序即优先级）。 */
+  async setViewSort(appToken, tableId, viewId, sortConfig) {
+    return this.request(
+      `/open-apis/base/v3/bases/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/views/${encodeURIComponent(viewId)}/sort`,
+      { method: 'PUT', body: { sort_config: sortConfig } },
+    )
+  }
+
   /** 列出仪表盘（v3）。 */
   async listDashboards(appToken) {
     const data = await this.request(

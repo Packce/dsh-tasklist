@@ -17,6 +17,7 @@ import {
   ensureOverviewApp,
   ensureOverviewFields,
   ensureOverviewViewOrder,
+  ensureReviewViews,
   ensureVisuals,
   listDistinctLists,
   listIdOf,
@@ -385,6 +386,13 @@ export async function publishPlan(plan, scheduled, warnings, options = {}) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       result.partial.push(`总览列顺序未校正：${message}`)
+    }
+    // 飞书端也维护「四象限」看板与「复盘」表格视图
+    try {
+      await ensureReviewViews(client, overview.appToken, overview.tableId)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      result.partial.push(`四象限/复盘视图未就绪：${message}`)
     }
     await syncOverviewRecords(
       client,

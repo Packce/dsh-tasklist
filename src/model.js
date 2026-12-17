@@ -24,6 +24,9 @@ export const GRANULARITY_RANGE = {
   细: [15, 30],
 }
 
+/** 达到该任务数即视为「大型清单」：未明确选择是否加入四象限时要求模型先问用户。 */
+export const LARGE_LIST_TASK_THRESHOLD = 15
+
 const DAY_INDEX = { 周日: 0, 周一: 1, 周二: 2, 周三: 3, 周四: 4, 周五: 5, 周六: 6 }
 
 /** 单任务参数 schema（原始 JSON Schema 子集）。 */
@@ -77,6 +80,10 @@ export const PLAN_PARAMETERS = {
         },
         required: ['day', 'start', 'end'],
       },
+    },
+    includeInQuadrant: {
+      type: 'boolean',
+      description: '是否把本次清单的任务加入四象限。整本书/整门课/整套视频等大型清单，必须先询问用户后如实传 true 或 false；小型清单可省略（默认 true）。',
     },
     tasks: {
       type: 'array',
@@ -291,6 +298,19 @@ export function normalizePlan(raw) {
 
   const totalMinutes = tasks.reduce((sum, task) => sum + task.minutes, 0)
 
+  let includeInQuadrant = true
+  if (raw.includeInQuadrant !== undefined) {
+    if (typeof raw.includeInQuadrant !== 'boolean') {
+      throw new Error(`includeInQuadrant 必须是布尔值 true 或 false，收到：${String(raw.includeInQuadrant)}`)
+    }
+    includeInQuadrant = raw.includeInQuadrant
+  } else if (tasks.length >= LARGE_LIST_TASK_THRESHOLD) {
+    throw new Error(
+      `本清单共 ${tasks.length} 项任务，属于大型清单。请先询问用户是否加入四象限，`
+      + '然后用 includeInQuadrant: true 或 false 重新调用。',
+    )
+  }
+
   return {
     plan: {
       title,
@@ -300,6 +320,7 @@ export function normalizePlan(raw) {
       startDate,
       weeks,
       weeklySlots,
+      includeInQuadrant,
       tasks,
     },
     warnings,
