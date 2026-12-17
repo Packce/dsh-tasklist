@@ -61,7 +61,7 @@ export const OVERVIEW_APP_NAME = '任务清单总览'
 export const OVERVIEW_APP_LEGACY_NAMES = ['00-系列总览']
 export const CALENDAR_VIEW_NAME = '任务日历'
 export const DASHBOARD_NAME = '完成进度'
-export const STATUS_RING_NAME = '状态分布'
+export const STATUS_RING_NAME = '任务进度总览'
 
 /** 任务状态取值（与飞书单选选项一致）。 */
 export const STATUS_VALUES = ['未开始', '进行中', '已完成']
@@ -362,7 +362,7 @@ export async function ensureOverviewViewOrder(client, appToken, tableId, viewNam
 }
 
 /**
- * 确保仪表盘存在，并补齐「状态分布」与每个清单一个环形图。
+ * 确保仪表盘存在，并补齐「任务进度总览」与每个清单一个环形图。
  * 需要 base:dashboard:create / base:dashboard:read 权限。
  */
 export async function ensureVisuals(client, {
