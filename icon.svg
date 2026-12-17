@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Task list">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#2E6BE6"/>
+  <rect x="16" y="14" width="32" height="36" rx="5" fill="#FFFFFF" opacity="0.95"/>
+  <g stroke="#2E6BE6" stroke-width="3" stroke-linecap="round" fill="none">
+    <path d="M23 24l3 3 5-6"/>
+    <path d="M23 34l3 3 5-6"/>
+    <path d="M23 44l3 3 5-6"/>
+  </g>
+  <g stroke="#9DB7E8" stroke-width="3" stroke-linecap="round">
+    <path d="M35 25h7"/>
+    <path d="M35 35h7"/>
+    <path d="M35 45h7"/>
+  </g>
+</svg>

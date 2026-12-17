@@ -1,0 +1,12 @@
+# dsh-tasklist bundle patch
+#
+# 单条 insert：把插件行挂到 profile 的插件树上。
+# 安装方式（任一）：
+#   dsh plugin --profile <name> add <本目录绝对路径>
+#   或通过 DSH 的插件管理器 install_bundle，target 指向本目录。
+#
+# 说明：本插件不读写 profile 的配置文件；飞书凭据经面板「设置」存入 DSH 凭据服务，
+# 未在界面配置时会回退读取同名环境变量（FEISHU_APP_ID / FEISHU_APP_SECRET / FEISHU_FOLDER_TOKEN）。
+- insert:
+    - id: tasklist
+      name: 'dsh-tasklist'

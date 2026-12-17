@@ -1,0 +1,168 @@
+{
+  "plugin": "dsh-tasklist",
+  "app": {
+    "type": "企业自建应用",
+    "auth": "tenant_access_token",
+    "apiBase": "https://open.feishu.cn",
+    "note": "需发布应用版本后权限才生效；应用还需对目标文件夹有编辑权限"
+  },
+  "required": [
+    {
+      "scope": "docx:document",
+      "name": "创建及编辑新版文档",
+      "why": "创建云文档并把任务清单写进去",
+      "endpoints": [
+        "POST /open-apis/docx/v1/documents",
+        "POST /open-apis/docx/v1/documents/{document_id}/blocks/{block_id}/descendant"
+      ]
+    },
+    {
+      "scope": "docx:document.block:convert",
+      "name": "文本内容转换为云文档块",
+      "why": "把 Markdown 清单转成飞书文档块",
+      "endpoints": [
+        "POST /open-apis/docx/v1/documents/blocks/convert"
+      ]
+    },
+    {
+      "scope": "bitable:app",
+      "name": "查看、评论、编辑和管理多维表格",
+      "why": "创建多维表格应用、读写字段、批量写入任务记录",
+      "endpoints": [
+        "POST /open-apis/bitable/v1/apps",
+        "GET /open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/fields",
+        "POST /open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/fields",
+        "POST /open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records/batch_create"
+      ]
+    },
+    {
+      "scope": "base:view:write_only",
+      "name": "创建并编辑多维表格视图",
+      "why": "创建日历视图（v1 接口不支持 calendar 类型，必须走 v3 base API）",
+      "endpoints": [
+        "POST /open-apis/base/v3/bases/{base_token}/tables/{table_id}/views"
+      ]
+    },
+    {
+      "scope": "base:view:read",
+      "name": "查看多维表格视图",
+      "why": "读取视图列表，避免重复创建日历视图",
+      "endpoints": [
+        "GET /open-apis/base/v3/bases/{base_token}/tables/{table_id}/views"
+      ]
+    },
+    {
+      "scope": "base:dashboard:create",
+      "name": "创建并编辑仪表盘",
+      "why": "创建仪表盘容器与环形图组件（完成进度看板）",
+      "endpoints": [
+        "POST /open-apis/base/v3/bases/{base_token}/dashboards",
+        "POST /open-apis/base/v3/bases/{base_token}/dashboards/{dashboard_id}/blocks"
+      ]
+    },
+    {
+      "scope": "base:dashboard:read",
+      "name": "查看仪表盘",
+      "why": "读取仪表盘与组件列表，避免重复创建",
+      "endpoints": [
+        "GET /open-apis/base/v3/bases/{base_token}/dashboards",
+        "GET /open-apis/base/v3/bases/{base_token}/dashboards/{dashboard_id}/blocks"
+      ]
+    },
+    {
+      "scope": "base:field:update",
+      "name": "更新多维表格字段",
+      "why": "设置单选选项配色（环形图分段颜色取自选项颜色），如「未开始」=灰色",
+      "endpoints": [
+        "PUT /open-apis/base/v3/bases/{base_token}/tables/{table_id}/fields/{field_id}"
+      ]
+    },
+    {
+      "scope": "im:message",
+      "name": "以应用身份发送消息",
+      "why": "每日提醒向指定群发送文本消息；仅在使用提醒功能时需要",
+      "endpoints": [
+        "POST /open-apis/im/v1/messages"
+      ]
+    }
+  ],
+  "optional": [
+    {
+      "scope": "drive:drive",
+      "name": "查看、评论、编辑和管理云空间中所有文件",
+      "why": "列出目标文件夹内容（查找/复用已有总览表与拖延记录表）；也用于校验文件夹可达性",
+      "whenNeeded": "团队发布与拖延记录复用已有表格时需要"
+    },
+    {
+      "scope": "drive:drive:readonly",
+      "name": "查看云空间中所有文件",
+      "why": "仅校验文件夹 token 与权限是否可用",
+      "whenNeeded": "只做自检、不需要建文件夹时"
+    }
+  ],
+  "alternatives": {
+    "docx:document": [
+      {
+        "scope": "docx:document:create",
+        "name": "创建新版文档",
+        "note": "只能建文档，不能写入块，需与 write_only 搭配"
+      },
+      {
+        "scope": "docx:document:write_only",
+        "name": "编辑新版文档",
+        "note": "可写块但不能建文档；与 create 组合可替代 docx:document"
+      }
+    ]
+  },
+  "notRequired": [
+    {
+      "scope": "contact:user.employee_id:readonly",
+      "reason": "接口返回的敏感字段，本插件不使用"
+    },
+    {
+      "scope": "*",
+      "reason": "不需要任何全量权限"
+    }
+  ],
+  "minimalSet": [
+    "docx:document",
+    "docx:document.block:convert",
+    "bitable:app",
+    "drive:drive"
+  ],
+  "environmentVariables": [
+    {
+      "name": "FEISHU_APP_ID",
+      "required": true,
+      "example": "cli_xxxxxxxxxxxx"
+    },
+    {
+      "name": "FEISHU_APP_SECRET",
+      "required": true,
+      "example": "xxxxxxxxxxxxxxxx",
+      "note": "在「任务清单」面板 → 设置里填写（存入 DSH 凭据服务），或通过同名环境变量提供；不回显、不入对话、不写入插件自己的文件或草稿"
+    },
+    {
+      "name": "FEISHU_FOLDER_TOKEN",
+      "required": true,
+      "example": "fldcnAbCdEf123456",
+      "howToGet": "飞书云空间打开目标文件夹，取 URL 中 /drive/folder/ 之后那一段"
+    },
+    {
+      "name": "FEISHU_BASE_URL",
+      "required": false,
+      "default": "https://open.feishu.cn",
+      "note": "Lark 国际版填 https://open.larksuite.com"
+    },
+    {
+      "name": "FEISHU_TASKLIST_DRAFT_DIR",
+      "required": false,
+      "default": "$DSH_HOME/tasklist-drafts"
+    }
+  ],
+  "verifyWith": {
+    "listFolder": "GET /open-apis/drive/v1/files?folder_token={FEISHU_FOLDER_TOKEN}&page_size=10",
+    "needsScope": ["drive:drive:readonly"],
+    "successMeans": "能列出文件 = token 有效且应用有该文件夹权限"
+  }
+}

@@ -1,0 +1,475 @@
+/**
+ * dsh-tasklist —— Web 端 HTTP 接口。
+ *
+ * 宿主通过 ctx.webServer.register 暴露只读/写回接口，供客户端页面 fetch：
+ *   GET  /tasklist/api/tasks    读总览表全部任务
+ *   POST /tasklist/api/status   回写单条任务状态
+ *
+ * 只挂在本地 Web 服务上；POST 要求 application/json，避免被普通表单跨站提交。
+ */
+
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { FeishuClient } from './feishu.js'
+import { resolveCredentialConfig } from './publish.js'
+import {
+  DEFAULT_CHAT_ID,
+  applyCheckin,
+  buildReminderText,
+  ensureProcTable,
+  listProcrastinations,
+  loadNotifyConfig,
+  localYMD,
+  summarizeProcrastinations,
+} from './daily.js'
+import { listOverviewTasks, loadOverviewState, setOverviewTaskStatus } from './overview.js'
+
+const PREFIX = '/tasklist/api/'
+
+/** 复习会话映射文件：listId → sessionId。 */
+function reviewMapPath() {
+  const override = (process.env.FEISHU_TASKLIST_STATE_DIR ?? '').trim()
+  if (override !== '') return join(override, 'review-sessions.json')
+  const home = (process.env.DSH_HOME ?? '').trim()
+  const dir = home !== '' ? join(home, 'tasklist') : join(homedir(), '.dsh', 'tasklist')
+  return join(dir, 'review-sessions.json')
+}
+
+async function loadReviewMap() {
+  try {
+    const parsed = JSON.parse(await readFile(reviewMapPath(), 'utf8'))
+    return parsed !== null && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+async function saveReviewMap(map) {
+  const path = reviewMapPath()
+  await mkdir(join(path, '..'), { recursive: true })
+  await writeFile(path, `${JSON.stringify(map, null, 2)}\n`, 'utf8')
+}
+
+/** 复习设置（全局一份）：{ provider, model }。 */
+function reviewSettingsPath() {
+  const override = (process.env.FEISHU_TASKLIST_STATE_DIR ?? '').trim()
+  if (override !== '') return join(override, 'review-settings.json')
+  const home = (process.env.DSH_HOME ?? '').trim()
+  const dir = home !== '' ? join(home, 'tasklist') : join(homedir(), '.dsh', 'tasklist')
+  return join(dir, 'review-settings.json')
+}
+
+async function loadReviewSettings() {
+  try {
+    const parsed = JSON.parse(await readFile(reviewSettingsPath(), 'utf8'))
+    return parsed !== null && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+async function saveReviewSettings(settings) {
+  const path = reviewSettingsPath()
+  await mkdir(join(path, '..'), { recursive: true })
+  await writeFile(path, `${JSON.stringify(settings, null, 2)}\n`, 'utf8')
+}
+
+/** 写一个 JSON 响应。 */
+function writeJson(res, status, body) {
+  res.statusCode = status
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-store')
+  res.end(JSON.stringify(body))
+}
+
+/** 读取 JSON 请求体（带体积上限）。 */
+function readJsonBody(req, limit = 65_536) {
+  return new Promise((resolve, reject) => {
+    let total = 0
+    const chunks = []
+    req.on('data', (chunk) => {
+      total += chunk.length
+      if (total > limit) {
+        reject(new Error('请求体过大'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8')
+      if (text.trim() === '') {
+        resolve({})
+        return
+      }
+      try {
+        resolve(JSON.parse(text))
+      } catch {
+        reject(new Error('请求体不是合法 JSON'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+/** 把一条任务拼成复习提示词。 */
+export function buildReviewPrompt(task) {
+  const lines = []
+  lines.push(`我要复习「${task.list}」里的 ${task.code}：${task.title}。`)
+  if (task.contentRange !== '' && task.contentRange !== undefined) {
+    lines.push('', `【内容范围】${task.contentRange}`)
+  }
+  if (task.knowledge !== '') {
+    lines.push('', '【知识点】')
+    for (const item of task.knowledge.split('；').filter(Boolean)) lines.push(`- ${item}`)
+  }
+  if (task.selfTest !== '') {
+    lines.push('', '【自测题】')
+    for (const item of task.selfTest.split('；').filter(Boolean)) lines.push(`- ${item}`)
+  }
+  if (task.goal !== '') lines.push('', `【完成标志】${task.goal}`)
+  lines.push(
+    '',
+    '请按这个节奏带我复习：',
+    '1. 先用两三句话帮我回忆这一节的核心结论；',
+    '2. 然后出一道自测题让我作答，先不要给答案；',
+    '3. 我答完后指出我漏掉或者说错的地方，并追问一个「为什么」；',
+    '4. 最后用一句话总结这次复习最该记住的东西。',
+    '不要一次性把所有答案列出来。',
+  )
+  return lines.join('\n')
+}
+
+/** 构造一条最小可用的用户消息（不依赖 @deepseek-ai/dsh-llm）。 */
+function userMessage(text) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  }
+}
+
+/**
+ * 向指定会话投递一条用户消息；会话未打开时先恢复。
+ * @returns 是否投递成功
+ */
+async function deliverToSession(ctx, sessionId, text, selection) {
+  if (ctx === undefined || typeof ctx.get !== 'function') throw new Error('宿主上下文不可用')
+  const agents = ctx.agents
+  if (agents === undefined) throw new Error('agents 服务不可用')
+  let agent = agents.get(sessionId)
+  if (agent === undefined) {
+    if (typeof agents.resume !== 'function') throw new Error('会话未打开且无法恢复')
+    const handle = await agents.resume({ resumeSessionId: sessionId })
+    agent = handle?.agent ?? undefined
+  }
+  if (agent === undefined) throw new Error('无法获得该会话的 agent')
+  // 选定的复习模型：在投递前切到该会话的下一步模型选择
+  if (selection !== undefined && selection !== null
+    && typeof selection.provider === 'string' && typeof selection.model === 'string'
+    && typeof agent.model?.select === 'function') {
+    try {
+      agent.model.select({ provider: selection.provider, model: selection.model })
+    } catch {
+      // 模型切换失败不阻断投递
+    }
+  }
+  agent.followup(userMessage(text))
+  try {
+    await ctx.sessions?.flush?.(agent.session)
+  } catch {
+    // flush 失败不影响已入队的消息
+  }
+  return true
+}
+async function withOverview(hostCtx, operation) {
+  const config = await resolveCredentialConfig(hostCtx?.get?.('credentials'))
+  if (config.appId === '' || config.appSecret === '') {
+    throw new Error('飞书凭据未配置：请在「任务清单」面板 → 设置里填写 App ID 与 App Secret')
+  }
+  const state = await loadOverviewState()
+  if (state === null) {
+    throw new Error('系列总览尚未创建，请先在 DSH 里发布一次任务清单')
+  }
+  const client = new FeishuClient({
+    appId: config.appId,
+    appSecret: config.appSecret,
+    baseUrl: config.baseUrl,
+    webBase: config.webBase,
+  })
+  return operation(client, state, config)
+}
+
+/**
+ * 造一个 `/tasklist/api` 前缀处理器。
+ * @param hostCtx - 宿主上下文（用其 agents / sessions / logger）
+ */
+export function createApiHandler(hostCtx) {
+  const logger = hostCtx?.logger
+  return async (req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
+    const method = pathname.startsWith(PREFIX) ? pathname.slice(PREFIX.length) : ''
+    try {
+      if (method === 'tasks') {
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { ok: false, error: '仅支持 GET' })
+          return
+        }
+        const tasks = await withOverview(hostCtx, (client, state) =>
+          listOverviewTasks(client, state.appToken, state.tableId))
+        writeJson(res, 200, { ok: true, tasks })
+        return
+      }
+
+      if (method === 'status') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        const contentType = String(req.headers['content-type'] ?? '')
+        if (!contentType.includes('application/json')) {
+          writeJson(res, 415, { ok: false, error: '需要 application/json' })
+          return
+        }
+        const body = await readJsonBody(req)
+        const recordId = typeof body.recordId === 'string' ? body.recordId : ''
+        const status = typeof body.status === 'string' ? body.status : ''
+        if (recordId === '') {
+          writeJson(res, 400, { ok: false, error: '缺少 recordId' })
+          return
+        }
+        await withOverview(hostCtx, (client, state) =>
+          setOverviewTaskStatus(client, state.appToken, state.tableId, recordId, status))
+        writeJson(res, 200, { ok: true, recordId, status })
+        return
+      }
+
+      if (method === 'review') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        const contentType = String(req.headers['content-type'] ?? '')
+        if (!contentType.includes('application/json')) {
+          writeJson(res, 415, { ok: false, error: '需要 application/json' })
+          return
+        }
+        const body = await readJsonBody(req)
+        const recordId = typeof body.recordId === 'string' ? body.recordId : ''
+        const offered = typeof body.sessionId === 'string' ? body.sessionId : ''
+        if (recordId === '') {
+          writeJson(res, 400, { ok: false, error: '缺少 recordId' })
+          return
+        }
+        const result = await withOverview(hostCtx, async (client, state) => {
+          const tasks = await listOverviewTasks(client, state.appToken, state.tableId)
+          const task = tasks.find(item => item.recordId === recordId)
+          if (task === undefined) throw new Error('找不到该任务')
+          const listId = `${task.list}`
+          const map = await loadReviewMap()
+          // 已有该清单的会话就复用；否则用客户端新建的会话并记下
+          let sessionId = typeof map[listId] === 'string' ? map[listId] : ''
+          if (sessionId === '' && offered !== '') {
+            sessionId = offered
+            map[listId] = offered
+            await saveReviewMap(map)
+          }
+          if (sessionId === '') {
+            throw new Error('没有可用的复习会话（客户端未能创建会话）')
+          }
+          const reused = sessionId !== offered
+          const prompt = buildReviewPrompt(task)
+          const settings = await loadReviewSettings()
+          const selection = typeof settings.provider === 'string' && typeof settings.model === 'string'
+            ? { provider: settings.provider, model: settings.model }
+            : undefined
+          await deliverToSession(hostCtx, sessionId, prompt, selection)
+          return { sessionId, list: task.list, code: task.code, reused, promptLength: prompt.length }
+        })
+        writeJson(res, 200, { ok: true, ...result })
+        return
+      }
+
+      if (method === 'models') {
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { ok: false, error: '仅支持 GET' })
+          return
+        }
+        const llm = hostCtx?.llm
+        if (llm === undefined) throw new Error('llm 服务不可用')
+        const providers = llm.listProviders()
+        const models = []
+        for (const provider of providers) {
+          try {
+            const list = await llm.listModels(provider.id)
+            for (const model of list) {
+              models.push({ provider: provider.id, providerName: provider.name, id: model.id, name: model.name ?? model.id })
+            }
+          } catch {
+            // 某个 provider 拉不到模型不影响其他
+          }
+        }
+        const settings = await loadReviewSettings()
+        const selected = typeof settings.provider === 'string' && typeof settings.model === 'string'
+          ? { provider: settings.provider, model: settings.model }
+          : null
+        writeJson(res, 200, {
+          ok: true,
+          providers: providers.map(provider => ({ id: provider.id, name: provider.name })),
+          models,
+          selected,
+        })
+        return
+      }
+
+      if (method === 'model') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        const contentType = String(req.headers['content-type'] ?? '')
+        if (!contentType.includes('application/json')) {
+          writeJson(res, 415, { ok: false, error: '需要 application/json' })
+          return
+        }
+        const body = await readJsonBody(req)
+        const provider = typeof body.provider === 'string' ? body.provider : ''
+        const model = typeof body.model === 'string' ? body.model : ''
+        if (provider === '' || model === '') {
+          writeJson(res, 400, { ok: false, error: '缺少 provider / model' })
+          return
+        }
+        await saveReviewSettings({ ...(await loadReviewSettings()), provider, model })
+        writeJson(res, 200, { ok: true, provider, model })
+        return
+      }
+
+      if (method === 'credentials') {
+        const creds = hostCtx?.get?.('credentials') ?? hostCtx?.credentials
+        if (creds === undefined) throw new Error('凭据服务不可用')
+        const REFS = [
+          ['appId', 'FEISHU_APP_ID'],
+          ['appSecret', 'FEISHU_APP_SECRET'],
+          ['folderToken', 'FEISHU_FOLDER_TOKEN'],
+          ['webBase', 'FEISHU_WEB_BASE'],
+        ]
+        if (req.method === 'GET') {
+          const info = {}
+          for (const [field, ref] of REFS) {
+            try {
+              const described = await creds.describe(ref)
+              info[field] = { configured: described?.configured === true, masked: described?.masked ?? '' }
+            } catch {
+              info[field] = { configured: false, masked: '' }
+            }
+          }
+          writeJson(res, 200, { ok: true, info })
+          return
+        }
+        if (req.method === 'POST') {
+          const contentType = String(req.headers['content-type'] ?? '')
+          if (!contentType.includes('application/json')) {
+            writeJson(res, 415, { ok: false, error: '需要 application/json' })
+            return
+          }
+          const body = await readJsonBody(req)
+          for (const [field, ref] of REFS) {
+            const value = typeof body[field] === 'string' ? body[field].trim() : ''
+            if (value !== '') await creds.set(ref, value)
+          }
+          writeJson(res, 200, { ok: true })
+          return
+        }
+        writeJson(res, 405, { ok: false, error: '仅支持 GET / POST' })
+        return
+      }
+
+      if (method === 'notify') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        const result = await withOverview(hostCtx, async (client, state) => {
+          const tasks = await listOverviewTasks(client, state.appToken, state.tableId)
+          const notify = await loadNotifyConfig()
+          const chatId = notify.chatId || DEFAULT_CHAT_ID
+          if (chatId === '') throw new Error('未配置提醒群 Chat ID：请在「任务清单」面板 → 设置里填写')
+          const text = buildReminderText(tasks, localYMD())
+          await client.sendChatText(chatId, text)
+          return { chatId, text }
+        })
+        writeJson(res, 200, { ok: true, ...result })
+        return
+      }
+
+      if (method === 'checkin') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        const body = await readJsonBody(req)
+        const items = Array.isArray(body.items) ? body.items : []
+        const strategy = body.strategy === 'postpone' ? 'postpone' : 'nextday'
+        const result = await withOverview(hostCtx, async (client, state, config) => {
+          const tasks = await listOverviewTasks(client, state.appToken, state.tableId)
+          const procState = await ensureProcTable(client, config.folderToken)
+          return applyCheckin(client, {
+            tasks,
+            items,
+            strategy,
+            overview: { appToken: state.appToken, tableId: state.tableId },
+            procState,
+          })
+        })
+        writeJson(res, 200, { ok: true, ...result })
+        return
+      }
+
+      if (method === 'stats') {
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { ok: false, error: '仅支持 GET' })
+          return
+        }
+        const result = await withOverview(hostCtx, async (client, state, config) => {
+          const procState = await ensureProcTable(client, config.folderToken)
+          const items = await listProcrastinations(client, procState)
+          return { stats: summarizeProcrastinations(items), url: procState.url ?? '' }
+        })
+        writeJson(res, 200, { ok: true, ...result })
+        return
+      }
+
+      if (method === 'notify-config') {
+        if (req.method === 'GET') {
+          const cfg = await loadNotifyConfig()
+          writeJson(res, 200, { ok: true, time: cfg.time, chatId: cfg.chatId })
+          return
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req)
+          const current = await loadReviewSettings()
+          const next = { ...current }
+          if (typeof body.time === 'string' && /^\d{1,2}:\d{2}$/u.test(body.time)) {
+            const [h, m] = body.time.split(':')
+            next.notifyTime = `${h.padStart(2, '0')}:${m}`
+          }
+          if (typeof body.chatId === 'string') next.chatId = body.chatId.trim()
+          await saveReviewSettings(next)
+          writeJson(res, 200, { ok: true })
+          return
+        }
+        writeJson(res, 405, { ok: false, error: '仅支持 GET / POST' })
+        return
+      }
+
+      writeJson(res, 404, { ok: false, error: `未知接口：${method}` })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      logger?.warn?.(`tasklist api ${method || '(root)'} failed: ${message}`)
+      writeJson(res, 500, { ok: false, error: message })
+    }
+  }
+}

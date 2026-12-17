@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Task List (dsh-tasklist)",
+    "description": "Turn study materials or work into an actionable, scheduled task list in DeepSeek Harness, then publish it to Feishu Docs and Bitable after you confirm. Adds a sidebar Task List panel with calendar, progress, review, and daily reminders. Feishu credentials are configured in the panel's Settings.",
+    "detail": "README.md"
+  }
+}

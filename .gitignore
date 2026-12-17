@@ -1,0 +1,15 @@
+# 依赖与打包产物
+node_modules/
+*.tgz
+
+# 本地运行数据（可能包含真实清单内容）
+.tasklist-drafts/
+.tmp/
+
+# 环境与编辑器
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db

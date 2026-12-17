@@ -1,0 +1,17 @@
+{
+  "scopes": {
+    "tenant": [
+      "docx:document",
+      "docx:document.block:convert",
+      "bitable:app",
+      "drive:drive",
+      "im:message",
+      "base:view:write_only",
+      "base:view:read",
+      "base:dashboard:create",
+      "base:dashboard:read",
+      "base:field:update"
+    ],
+    "user": []
+  }
+}
