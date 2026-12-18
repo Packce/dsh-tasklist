@@ -3,7 +3,9 @@ import { normalizePlan, PLAN_PARAMETERS, GRANULARITY_RANGE } from '../src/model.
 import { scheduleTasks, orderTasks } from '../src/schedule.js'
 import { renderDocument, renderPreview, humanMinutes } from '../src/render.js'
 import { parseCommandInput, parseSlots, buildInstruction } from '../index.js'
+import { reviewSessionTitle } from '../src/api.js'
 import { createInboxTask, deriveQuadrant, syncOverviewRecords, listOverviewTasks } from '../src/overview.js'
+import { applyCheckin, localYMD, addDays } from '../src/daily.js'
 
 // ---------- 1. schema 里只出现受支持的 JSON Schema 关键字 ----------
 const ALLOWED = new Set([
@@ -251,5 +253,125 @@ const mapped = await listOverviewTasks({
 assert.equal(mapped[0].inQuadrant, false)
 assert.equal(mapped[0].quadrant, '重要不紧急')
 console.log('✓ 总览任务能正确读取「纳入四象限」标记')
+
+assert.equal(reviewSessionTitle('《线性代数》第三章 学习清单'), '复习 · 《线性代数》第三章 学习清单')
+
+// ---------- 17. 顺延：只排明天空闲时段 / 按清单整体延后 ----------
+const OFFSET_MS = 480 * 60 * 1000
+const dayStart = (ymd) => {
+  const [y, m, d] = ymd.split('-').map(Number)
+  return Date.UTC(y, m - 1, d) - OFFSET_MS
+}
+const today = localYMD()
+const tomorrow = addDays(today, 1)
+const dayAfter = addDays(today, 2)
+const todayStart = dayStart(today)
+const tomorrowStart = dayStart(tomorrow)
+const dayAfterStart = dayStart(dayAfter)
+const makeCheckinClient = () => {
+  const updates = []
+  const entries = []
+  return {
+    updates,
+    entries,
+    updateRecord: async (_app, _table, recordId, fields) => { updates.push({ recordId, fields }) },
+    batchCreateRecords: async (_app, _table, records) => { entries.push(...records); return records.length },
+  }
+}
+const baseTask = (overrides) => ({
+  recordId: 'x',
+  code: 'T1',
+  title: '任务',
+  list: '清单',
+  minutes: 30,
+  status: '未开始',
+  originalDate: '',
+  date: todayStart,
+  startAt: todayStart + 20 * 60 * 60 * 1000,
+  endAt: todayStart + 20.5 * 60 * 60 * 1000,
+  ...overrides,
+})
+
+// 17a. nextday：只移动今天未完成的任务，排进明天空闲时段并避开已有任务
+const nextClient = makeCheckinClient()
+const aTask = baseTask({ recordId: 'a', code: 'T1', minutes: 50, list: '清单A' })
+const bTask = baseTask({ recordId: 'b', code: 'T2', minutes: 30, list: '清单A' })
+const occupiedTomorrow = baseTask({
+  recordId: 'occupied', code: 'T9', list: '清单B', minutes: 60,
+  date: tomorrowStart, startAt: tomorrowStart + 10 * 60 * 60 * 1000, endAt: tomorrowStart + 11 * 60 * 60 * 1000,
+})
+const nextResult = await applyCheckin(nextClient, {
+  tasks: [aTask, bTask, occupiedTomorrow],
+  items: [
+    { recordId: 'a', completed: false, reason: '没空' },
+    { recordId: 'b', completed: false, reason: '没空' },
+  ],
+  strategy: 'nextday',
+  tomorrowSlots: [{ start: '09:00', end: '12:00' }],
+  overview: { appToken: 'app', tableId: 'tbl' },
+  procState: { appToken: 'papp', tableId: 'ptbl' },
+})
+assert.equal(nextResult.moved, 2)
+assert.equal(nextResult.strategyLabel, '排到明天空闲时段')
+const nextMoves = nextClient.updates.filter(u => u.fields.计划日期 !== undefined)
+assert.equal(nextMoves.length, 2)
+const movedA = nextMoves.find(u => u.recordId === 'a').fields
+const movedB = nextMoves.find(u => u.recordId === 'b').fields
+assert.equal(movedA.计划日期, tomorrowStart)
+assert.equal(movedA.开始时刻, tomorrowStart + 9 * 60 * 60 * 1000)
+assert.equal(movedA.结束时刻, tomorrowStart + (9 * 60 + 50) * 60 * 1000)
+assert.equal(movedA.原计划日期, today)
+assert.equal(movedB.开始时刻, tomorrowStart + 11 * 60 * 60 * 1000)
+assert.equal(movedB.结束时刻, tomorrowStart + 11.5 * 60 * 60 * 1000)
+assert.ok(nextClient.entries.every(entry => entry.处理方式 === '排到明天空闲时段'))
+
+// 17b. nextday：时间不够时整次拒绝，不写飞书
+const rejectedClient = makeCheckinClient()
+await assert.rejects(() => applyCheckin(rejectedClient, {
+  tasks: [baseTask({ recordId: 'a', minutes: 50 })],
+  items: [{ recordId: 'a', completed: false, reason: '' }],
+  strategy: 'nextday',
+  tomorrowSlots: [{ start: '09:00', end: '09:30' }],
+  overview: { appToken: 'app', tableId: 'tbl' },
+  procState: { appToken: 'papp', tableId: 'ptbl' },
+}), /空闲时间不够/)
+assert.equal(rejectedClient.updates.length, 0)
+
+// 17c. postpone：只有今天有未完成任务的清单整体顺延，包含今天；其它清单不动
+const sqlToday = baseTask({ recordId: 's1', code: 'T4', list: 'SQL清单' })
+const sqlFuture = baseTask({
+  recordId: 's2', code: 'T6', list: 'SQL清单', date: tomorrowStart,
+  startAt: tomorrowStart + 20 * 60 * 60 * 1000, endAt: tomorrowStart + 20.5 * 60 * 60 * 1000,
+})
+const dlToday = baseTask({ recordId: 'd1', code: 'T5', list: 'DL清单' })
+const dlFuture = baseTask({
+  recordId: 'd2', code: 'T7', list: 'DL清单', date: tomorrowStart,
+  startAt: tomorrowStart + 20 * 60 * 60 * 1000, endAt: tomorrowStart + 20.5 * 60 * 60 * 1000,
+})
+const postponeClient = makeCheckinClient()
+const postponeResult = await applyCheckin(postponeClient, {
+  tasks: [sqlToday, sqlFuture, dlToday, dlFuture],
+  items: [
+    { recordId: 's1', completed: false, reason: '' },
+    { recordId: 'd1', completed: true, reason: '' },
+  ],
+  strategy: 'postpone',
+  overview: { appToken: 'app', tableId: 'tbl' },
+  procState: { appToken: 'papp', tableId: 'ptbl' },
+})
+assert.equal(postponeResult.moved, 2)
+assert.equal(postponeResult.strategyLabel, '按清单整体延后（含今天）')
+const postponeMoves = postponeClient.updates.filter(u => u.fields.计划日期 !== undefined)
+assert.deepEqual(new Set(postponeMoves.map(u => u.recordId)), new Set(['s1', 's2']))
+const movedSqlToday = postponeMoves.find(u => u.recordId === 's1').fields
+const movedSqlFuture = postponeMoves.find(u => u.recordId === 's2').fields
+assert.equal(movedSqlToday.计划日期, tomorrowStart)
+assert.equal(movedSqlToday.原计划日期, today)
+assert.equal(movedSqlFuture.计划日期, dayAfterStart)
+assert.equal(movedSqlFuture.原计划日期, tomorrow)
+assert.equal(postponeClient.updates.some(u => u.recordId === 'd2'), false)
+assert.equal(postponeClient.updates.some(u => u.recordId === 'd1' && u.fields.计划日期 !== undefined), false)
+assert.equal(postponeClient.updates.some(u => u.recordId === 'd1' && u.fields.状态 === '已完成'), true)
+console.log('✓ 两种顺延策略（明天空闲时段 / 按清单整体）正确')
 
 console.log('\n全部通过')

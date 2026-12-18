@@ -247,20 +247,23 @@
 - **清单**：按「所属清单」分组；点状态胶囊在 未开始 → 进行中 → 已完成 间切换并回写飞书；点任务行打开详情弹窗；顶部有一句话录入框
 - **四象限**：四格展示未完成任务，拖拽换象限并写回总览表 `象限` 字段；一句话录入与会话待确认转待办进入「临时任务」清单
 - **日历**：月 / 周 / 日 三种视图，按「计划日期」铺开
-- **完成进度**：任务进度总览环形图、本日/本周/本月完成比例、今日完成情况打卡区（打卡、顺延、立即发送提醒、查看拖延统计）
+- **完成进度**：任务进度总览环形图、本日/本周/本月完成比例、今日完成情况打卡区（打卡、顺延、立即发送提醒、查看拖延统计）。两种顺延：`nextday` 只移动今天未完成的任务，先让用户填写明天的空闲时段，再按顺序排进去并避开明天已有任务；`postpone` 只处理今天有未完成任务的清单，把这些清单里今天及以后的未完成任务整体 +1 天（含今天）。打卡提交时按钮禁用，成功后当天隐藏；服务端用 `checkin-state.json` 拒绝同一天重复提交，并用进程内锁挡住并发双击
 - **复盘**：按 今天 / 本周 / 本月 / 全部 统计期内完成量、期内计划数、计划完成率、象限完成分布，并列出已完成清单
 - **设置**：填写飞书凭据与提醒设置（App ID、App Secret、文件夹 Token、控制台域名、每日提醒时间、提醒群 Chat ID）
-- 清单行显示「内容范围」；任务详情弹窗中「内容范围」位于「计划时间」与「完成标志」之间
+- 清单行显示「内容范围」；任务详情弹窗的字段顺序与总览表一致
 - **会话待确认转待办**：宿主以 `{ global: true, prepend: true }` 监听 `user-questions/request` 与 `approval/request`（仅观察并调用 `next()`）。客户端在 `conversation.session.header.utilities` 插槽显示「待确认 N / 加入临时任务」按钮；不使用 `conversation.input.dock`，因为提问/审批时 composer 会被替换，dock 不会渲染。点击后调用 `/from-conversation` 创建到「临时任务」
 
 宿主通过 `ctx.webServer.register({ kind: 'prefix', path: '/tasklist/api' })` 暴露接口：
 `GET tasks`、`POST status`、`POST quadrant`、`POST quick-add`、`GET pending`（可带 `?sessionId=`）、
 `GET pending-debug`（诊断计数）、`POST from-conversation`、`POST review`、`GET models`、`POST model`、
-`GET/POST credentials`、`GET/POST notify-config`、`POST checkin`、`POST notify`、`GET stats`，
+`GET/POST credentials`、`GET/POST notify-config`、`POST checkin`、`POST notify`、`GET stats`、
+`POST review-titles`（批量修正已有复习会话标题），
 客户端用 `fetch` 调用（客户端服务目录里没有直接调宿主服务的通道）。
 
 - 凭据值永远不返回浏览器：`GET credentials` 只返回每个字段的 `configured` 与 `masked`
 - POST 要求 `application/json`，请求体上限 64KB；`/notify-config` 与 `/model` 保存时都会保留另一方的已有字段
+- `POST checkin` 请求体：`{ items, strategy, tomorrowSlots }`。`nextday` 必须带 `tomorrowSlots: [{ start:'HH:MM', end:'HH:MM' }]`；`postpone` 使用清单级顺延。两种策略都会先校验、后写入，时间不够时不会留下部分修改；服务端用 `checkin-state.json` 与进程内锁拒绝同一天重复提交
+- `GET tasks` 返回 `checkinDoneToday`，供客户端决定是否隐藏打卡表单
 - 每日提醒在 `apply()` 内用 30 秒间隔的 `setInterval`（unref）检查，到点后当天只发一次；未配置提醒群 Chat ID 时不发送
 - `GET tasks` / `POST status` / `POST review` 等都依赖已创建的总览表；未创建时返回「系列总览尚未创建，请先在 DSH 里发布一次任务清单」
 
@@ -271,6 +274,7 @@
   注入后会话不再空白，因此同清单复用、换清单自动新建
 - 投递：`agents.get` → 缺失则 `agents.resume({ resumeSessionId })` →
   `agent.followup(message)` → `sessions.flush`
+- 会话标题：投递前调用 `sessionTitle.rename(session, '复习 · ' + 清单名)` 固定命名；仅在标题来源不是 `user` 时改名，保护用户手动改名。`POST /tasklist/api/review-titles` 可批量给已有复习会话补改名
 - 复习模型：在面板顶部选择，保存在 `review-settings.json` 的 `provider` / `model` 字段；投递前调用 `agent.model.select` 切换（失败不阻断投递）
 - ⚠️ **跳转必须传裸 SessionId**：`uiWorkspace.openSession(sessionId)`。
   `SessionTarget = SessionId | SubagentAddress`，传 `{ sessionId }` 会走地址分支解析出
@@ -371,8 +375,10 @@
 | 7b | 一句话录入「明天下午交报告 #必做」 | 解析出日期/时间/优先级，确认后进入「临时任务」清单，编号 `Q` 开头，默认 30 分钟 |
 | 7c | 把任务状态切到「已完成」 | 写入 `完成时间`；重新打开时清空；重复发布按任务编号保留完成状态、完成时间、象限与原计划日期 |
 | 7d | 会话中模型提问或等待审批 | 会话标题栏出现「待确认 N / 加入临时任务」，不影响原确认流程 |
+| 7e | 打卡选「排到明天空闲时段」但明天时间不够 | 整次拒绝并提示缺口，不写入任何任务 |
+| 7f | 同一天重复提交打卡 | 服务端返回 409「今日已提交过打卡」，客户端隐藏表单 |
 | 8 | 缺 App Secret（`FEISHU_APP_SECRET`）| 报错且不发起任何网络请求 |
 | 9 | 云文档写入失败 | 错误信息带本地草稿路径 |
 | 10 | 发布成功 | 同时返回云文档链接、多维表格链接、记录数、草稿路径 |
 
-自动化覆盖：`test/smoke.mjs`（模型 / 排期 / 渲染 / 指令解析 / 四象限与一句话录入 / 完成留痕）、`test/plugin.mjs`（注册契约 / 待确认监听 / 飞书链路 / 失败路径）。
+自动化覆盖：`test/smoke.mjs`（模型 / 排期 / 渲染 / 指令解析 / 四象限与一句话录入 / 完成留痕 / 两种顺延策略）、`test/plugin.mjs`（注册契约 / 待确认监听 / 飞书链路 / 失败路径）。

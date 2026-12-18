@@ -20,14 +20,19 @@ import {
   buildReminderText,
   ensureProcTable,
   listProcrastinations,
+  loadCheckinState,
   loadNotifyConfig,
   localYMD,
+  saveCheckinState,
   summarizeProcrastinations,
 } from './daily.js'
 import { listOverviewTasks, loadOverviewState, setOverviewTaskQuadrant, setOverviewTaskStatus, createInboxTask } from './overview.js'
 import { getAddedSource, getPending, listPending, markPendingPoll, pendingDebug, rememberAddedSource, removePending } from './pending.js'
 
 const PREFIX = '/tasklist/api/'
+
+/** 同一时间只允许一个打卡提交，避免双击并发时重复顺延。 */
+let checkinInFlight = false
 
 /** 复习会话映射文件：listId → sessionId。 */
 function reviewMapPath() {
@@ -153,11 +158,48 @@ function userMessage(text) {
   }
 }
 
+/** 复习会话的固定标题模板：复习 · {清单名}。 */
+export function reviewSessionTitle(listName) {
+  return `复习 · ${String(listName ?? '').trim()}`
+}
+
+/** 取 sessionTitle 服务；老版本或测试环境可能没有。 */
+function sessionTitleService(ctx) {
+  try {
+    return typeof ctx?.get === 'function' ? ctx.get('sessionTitle') : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 把复习会话命名为固定模板。
+ * 会话标题若已被用户手动改过（source=user），不覆盖。
+ */
+function applyReviewSessionTitle(ctx, session, listName) {
+  const title = reviewSessionTitle(listName)
+  if (title === '复习 ·') return false
+  const service = sessionTitleService(ctx)
+  if (service === undefined || typeof service.rename !== 'function') return false
+  try {
+    if (typeof service.get === 'function') {
+      const current = service.get(session)
+      if (current?.source?.kind === 'user') return false
+    }
+    service.rename(session, title)
+    return true
+  } catch {
+    // 改名失败不影响复习消息投递
+    return false
+  }
+}
+
 /**
  * 向指定会话投递一条用户消息；会话未打开时先恢复。
+ * listName 非空时顺带把会话标题命名为「复习 · 清单名」。
  * @returns 是否投递成功
  */
-async function deliverToSession(ctx, sessionId, text, selection) {
+async function deliverToSession(ctx, sessionId, text, selection, listName = '') {
   if (ctx === undefined || typeof ctx.get !== 'function') throw new Error('宿主上下文不可用')
   const agents = ctx.agents
   if (agents === undefined) throw new Error('agents 服务不可用')
@@ -168,6 +210,7 @@ async function deliverToSession(ctx, sessionId, text, selection) {
     agent = handle?.agent ?? undefined
   }
   if (agent === undefined) throw new Error('无法获得该会话的 agent')
+  if (listName !== '') applyReviewSessionTitle(ctx, agent.session, listName)
   // 选定的复习模型：在投递前切到该会话的下一步模型选择
   if (selection !== undefined && selection !== null
     && typeof selection.provider === 'string' && typeof selection.model === 'string'
@@ -186,6 +229,57 @@ async function deliverToSession(ctx, sessionId, text, selection) {
   }
   return true
 }
+
+/** 把 review-sessions.json 中已记录的复习会话统一改成固定模板标题。 */
+async function renameReviewSessions(ctx) {
+  if (ctx === undefined || typeof ctx.get !== 'function') throw new Error('宿主上下文不可用')
+  const agents = ctx.agents
+  if (agents === undefined) throw new Error('agents 服务不可用')
+  if (sessionTitleService(ctx) === undefined) throw new Error('sessionTitle 服务不可用')
+  const map = await loadReviewMap()
+  const renamed = []
+  const skipped = []
+  const failed = []
+  for (const [listName, sessionId] of Object.entries(map)) {
+    if (typeof sessionId !== 'string' || sessionId === '') continue
+    let agent = typeof agents.get === 'function' ? agents.get(sessionId) : undefined
+    let handle
+    let resumed = false
+    if (agent === undefined) {
+      try {
+        handle = await agents.resume({ resumeSessionId: sessionId })
+        agent = handle?.agent
+        resumed = true
+      } catch (error) {
+        failed.push(`${listName}: ${error instanceof Error ? error.message : String(error)}`)
+        continue
+      }
+    }
+    if (agent === undefined) {
+      failed.push(`${listName}: 无法恢复会话`)
+      continue
+    }
+    if (applyReviewSessionTitle(ctx, agent.session, listName)) {
+      try {
+        await ctx.sessions?.flush?.(agent.session)
+      } catch {
+        // 标题事件已写入内存会话，flush 失败不阻断
+      }
+      renamed.push(listName)
+    } else {
+      skipped.push(listName)
+    }
+    if (resumed && typeof handle?.dispose === 'function') {
+      try {
+        await handle.dispose()
+      } catch {
+        // 释放临时恢复的 agent 失败不影响标题
+      }
+    }
+  }
+  return { renamed, skipped, failed }
+}
+
 async function withOverview(hostCtx, operation) {
   const config = await resolveCredentialConfig(hostCtx?.get?.('credentials'))
   if (config.appId === '' || config.appSecret === '') {
@@ -221,7 +315,9 @@ export function createApiHandler(hostCtx) {
         }
         const tasks = await withOverview(hostCtx, (client, state) =>
           listOverviewTasks(client, state.appToken, state.tableId))
-        writeJson(res, 200, { ok: true, tasks })
+        const checkinState = await loadCheckinState()
+        const checkinDoneToday = checkinState !== null && checkinState.date === localYMD()
+        writeJson(res, 200, { ok: true, tasks, checkinDoneToday })
         return
       }
 
@@ -420,9 +516,19 @@ export function createApiHandler(hostCtx) {
           const selection = typeof settings.provider === 'string' && typeof settings.model === 'string'
             ? { provider: settings.provider, model: settings.model }
             : undefined
-          await deliverToSession(hostCtx, sessionId, prompt, selection)
+          await deliverToSession(hostCtx, sessionId, prompt, selection, task.list)
           return { sessionId, list: task.list, code: task.code, reused, promptLength: prompt.length }
         })
+        writeJson(res, 200, { ok: true, ...result })
+        return
+      }
+
+      if (method === 'review-titles') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { ok: false, error: '仅支持 POST' })
+          return
+        }
+        const result = await renameReviewSessions(hostCtx)
         writeJson(res, 200, { ok: true, ...result })
         return
       }
@@ -544,22 +650,44 @@ export function createApiHandler(hostCtx) {
           writeJson(res, 405, { ok: false, error: '仅支持 POST' })
           return
         }
-        const body = await readJsonBody(req)
-        const items = Array.isArray(body.items) ? body.items : []
-        const strategy = body.strategy === 'postpone' ? 'postpone' : 'nextday'
-        const result = await withOverview(hostCtx, async (client, state, config) => {
-          const tasks = await listOverviewTasks(client, state.appToken, state.tableId)
-          const procState = await ensureProcTable(client, config.folderToken)
-          return applyCheckin(client, {
-            tasks,
-            items,
-            strategy,
-            overview: { appToken: state.appToken, tableId: state.tableId },
-            procState,
+        if (checkinInFlight) {
+          writeJson(res, 409, { ok: false, error: '正在提交打卡，请稍候。' })
+          return
+        }
+        checkinInFlight = true
+        try {
+          const today = localYMD()
+          const previous = await loadCheckinState()
+          if (previous !== null && previous.date === today) {
+            writeJson(res, 409, { ok: false, error: '今日已提交过打卡，不能重复提交。' })
+            return
+          }
+          const body = await readJsonBody(req)
+          const items = Array.isArray(body.items) ? body.items : []
+          const strategy = body.strategy === 'postpone' ? 'postpone' : 'nextday'
+          const tomorrowSlots = Array.isArray(body.tomorrowSlots) ? body.tomorrowSlots : []
+          const result = await withOverview(hostCtx, async (client, state, config) => {
+            const tasks = await listOverviewTasks(client, state.appToken, state.tableId)
+            const procState = await ensureProcTable(client, config.folderToken)
+            return applyCheckin(client, {
+              tasks,
+              items,
+              strategy,
+              tomorrowSlots,
+              overview: { appToken: state.appToken, tableId: state.tableId },
+              procState,
+            })
           })
-        })
-        writeJson(res, 200, { ok: true, ...result })
-        return
+          try {
+            await saveCheckinState({ date: today, strategy, submittedAt: new Date().toISOString() })
+          } catch (error) {
+            hostCtx?.logger?.warn?.(`checkin state save failed: ${error instanceof Error ? error.message : String(error)}`)
+          }
+          writeJson(res, 200, { ok: true, ...result })
+          return
+        } finally {
+          checkinInFlight = false
+        }
       }
 
       if (method === 'stats') {

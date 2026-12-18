@@ -11,7 +11,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useCallback, useEffect, useMemo, useState } = React
+    const { useCallback, useEffect, useMemo, useRef, useState } = React
     /** apply 里拿到的客户端 ctx，供组件调用 uiWorkspace。 */
     let hostCtx = null
     /** 可选注入的 remote 服务；未就绪时为 null。 */
@@ -148,6 +148,41 @@ window.__ModuleLoader__.load({
       return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
     }
     const pad2 = (n) => String(n).padStart(2, '0')
+    const parseFreeSlots = (text) => {
+      const source = (typeof text === 'string' ? text : '').replace(/：/gu, ':').replace(/～/gu, '~')
+      const pattern = /(\d{1,2}):(\d{2})\s*(?:-|~|—|–|至|到)\s*(\d{1,2}):(\d{2})/gu
+      const slots = []
+      let match
+      while ((match = pattern.exec(source)) !== null) {
+        const startHour = Number(match[1])
+        const startMinute = Number(match[2])
+        const endHour = Number(match[3])
+        const endMinute = Number(match[4])
+        if (startHour > 23 || startMinute > 59 || endMinute > 59) {
+          return { slots: [], error: '时间格式不正确，请用 HH:MM-HH:MM。' }
+        }
+        const start = startHour * 60 + startMinute
+        const end = endHour === 24 && endMinute === 0 ? 1440 : endHour * 60 + endMinute
+        if (endHour > 24 || (endHour === 24 && endMinute !== 0)) {
+          return { slots: [], error: '时间格式不正确，请用 HH:MM-HH:MM。' }
+        }
+        if (end <= start) {
+          return { slots: [], error: '每段结束时间必须晚于开始时间。' }
+        }
+        slots.push({
+          start: `${pad2(Math.floor(start / 60))}:${pad2(start % 60)}`,
+          end: end === 1440 ? '24:00' : `${pad2(Math.floor(end / 60))}:${pad2(end % 60)}`,
+        })
+      }
+      if (slots.length === 0) {
+        return { slots: [], error: '请填写明天空闲时间，例如 09:00-12:00, 14:00-18:00。' }
+      }
+      const leftover = source.replace(pattern, '').replace(/[\s,，;；、]+/gu, '')
+      if (leftover !== '') {
+        return { slots: [], error: '时间格式看不懂，请用 HH:MM-HH:MM，多段用逗号分隔。' }
+      }
+      return { slots, error: '' }
+    }
     const localYMDOf = (ms) => {
       const d = new Date(ms)
       return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
@@ -389,8 +424,13 @@ window.__ModuleLoader__.load({
       const [detail, setDetail] = useState(null)
       const [reviewRange, setReviewRange] = useState('week')
       const [quick, setQuick] = useState({ text: '', preview: null, message: '', busy: false })
+      const [checkinBusy, setCheckinBusy] = useState(false)
+      const [nextdaySlots, setNextdaySlots] = useState('')
+      const checkinBusyRef = useRef(false)
       const [settings, setSettings] = useState({ open: false, appId: '', appSecret: '', folderToken: '', webBase: '', notifyTime: '22:00', chatId: '', info: null, message: '' })
       const todayKey = fmtDay(Date.now())
+      const tomorrowKey = fmtDay(startOfDayMs(Date.now()) + 86_400_000)
+      const nextdaySlotParse = useMemo(() => parseFreeSlots(nextdaySlots), [nextdaySlots])
 
       const openSettings = useCallback(async () => {
         setSettings((prev) => ({ ...prev, open: !prev.open, message: '' }))
@@ -437,21 +477,37 @@ window.__ModuleLoader__.load({
           setSettings((prev) => ({ ...prev, message: error.message ?? String(error) }))
         }
       }, [settings])
-      const [state, setState] = useState({ status: 'idle', tasks: [], error: '' })
+      const [state, setState] = useState({ status: 'idle', tasks: [], error: '', checkinDoneToday: false })
 
-      const load = useCallback(async () => {
-        setState((prev) => ({ ...prev, status: 'loading', error: '' }))
+      const load = useCallback(async (quiet = false) => {
+        if (!quiet) setState((prev) => ({ ...prev, status: 'loading', error: '' }))
         try {
           const response = await fetch(`${API}/tasks`)
           const payload = await response.json()
           if (payload.ok !== true) throw new Error(payload.error ?? '读取失败')
-          setState({ status: 'ready', tasks: payload.tasks ?? [], error: '' })
+          setState({ status: 'ready', tasks: payload.tasks ?? [], error: '', checkinDoneToday: payload.checkinDoneToday === true })
         } catch (error) {
+          if (quiet) return
           setState((prev) => ({ ...prev, status: 'error', error: error.message ?? String(error) }))
         }
       }, [])
 
       useEffect(() => { void load() }, [load])
+
+      // 从飞书改完切回 DSH（或隔一会儿）自动刷新；静默刷新不闪烁加载状态
+      useEffect(() => {
+        const refresh = () => {
+          if (document.visibilityState === 'visible') void load(true)
+        }
+        window.addEventListener('focus', refresh)
+        document.addEventListener('visibilitychange', refresh)
+        const timer = setInterval(refresh, 15000)
+        return () => {
+          window.removeEventListener('focus', refresh)
+          document.removeEventListener('visibilitychange', refresh)
+          clearInterval(timer)
+        }
+      }, [load])
 
       const setStatus = useCallback(async (task) => {
         const next = STATUS[(STATUS.indexOf(task.status) + 1) % STATUS.length]
@@ -779,7 +835,19 @@ window.__ModuleLoader__.load({
       })
 
       const doCheckin = async () => {
+        if (checkinBusyRef.current || state.checkinDoneToday) return
         setNote2('')
+        let tomorrowSlots = []
+        if (strategy === 'nextday') {
+          const parsed = parseFreeSlots(nextdaySlots)
+          if (parsed.error !== '') {
+            setNote2(parsed.error)
+            return
+          }
+          tomorrowSlots = parsed.slots
+        }
+        checkinBusyRef.current = true
+        setCheckinBusy(true)
         try {
           const items = todays.map((task) => {
             const d = decisionOf(task)
@@ -788,15 +856,23 @@ window.__ModuleLoader__.load({
           const response = await fetch(`${API}/checkin`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ items, strategy }),
+            body: JSON.stringify({ items, strategy, tomorrowSlots }),
           })
           const payload = await response.json()
           if (payload.ok !== true) throw new Error(payload.error ?? '提交失败')
-          setNote2(`已记录 ${payload.recorded} 项未完成，顺延 ${payload.moved} 项任务`)
+          setState((prev) => ({ ...prev, checkinDoneToday: true }))
+          const action = strategy === 'postpone'
+            ? '按清单整体延后'
+            : `排到明天（${tomorrowKey}）空闲时段`
+          setNote2(`已记录 ${payload.recorded} 项未完成，已${action} ${payload.moved} 项任务`)
           setDecisions({})
+          setNextdaySlots('')
           await load()
         } catch (error) {
           setNote2(error.message ?? String(error))
+        } finally {
+          checkinBusyRef.current = false
+          setCheckinBusy(false)
         }
       }
 
@@ -827,6 +903,16 @@ window.__ModuleLoader__.load({
       const renderCheckin = () => {
         const btn = { padding: '4px 12px', borderRadius: 999, border: '1px solid var(--dsw-alias-border-weak, rgba(255,255,255,.2))', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12 }
         const pending = todays.filter((task) => !decisionOf(task).completed)
+        const pendingMinutes = pending.reduce((sum, task) => sum + Math.max(1, Number(task.minutes) || 0), 0)
+        const pendingLists = new Set(pending.map((task) => task.list))
+        const completedTodayIds = new Set(todays.filter((task) => decisionOf(task).completed).map((task) => task.recordId))
+        const affectedTasks = state.tasks.filter((task) => pendingLists.has(task.list)
+          && task.status !== '已完成'
+          && task.date !== null
+          && fmtDay(task.date) >= todayKey
+          && !completedTodayIds.has(task.recordId))
+        const nextdayInvalid = strategy === 'nextday' && nextdaySlotParse.error !== ''
+        const submitDisabled = checkinBusy || nextdayInvalid
         return h('div', { style: { marginTop: 18, display: 'flex', flexDirection: 'column', gap: 10 } },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
             h('strong', null, `今日完成情况（${todays.length}）`),
@@ -856,19 +942,52 @@ window.__ModuleLoader__.load({
               }),
             )
           }),
-          pending.length === 0
+          state.checkinDoneToday === true
+            ? h('div', { style: { opacity: 0.75 } }, '今日已提交打卡，不能重复提交。')
+            : null,
+          pending.length === 0 || state.checkinDoneToday === true
             ? null
-            : h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
-                h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' } },
-                  h('input', { type: 'radio', checked: strategy === 'nextday', onChange: () => setStrategy('nextday') }),
-                  '把今日未完成的顺延到下一天',
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+                  h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' } },
+                    h('input', { type: 'radio', checked: strategy === 'nextday', disabled: checkinBusy, onChange: () => setStrategy('nextday') }),
+                    '只顺延今天未完成的任务（排到明天空闲时段）',
+                  ),
+                  h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' } },
+                    h('input', { type: 'radio', checked: strategy === 'postpone', disabled: checkinBusy, onChange: () => setStrategy('postpone') }),
+                    '按清单整体延后（含今天）',
+                  ),
+                  h('span', { style: { flex: 1 } }),
+                  h('button', {
+                    type: 'button',
+                    style: { ...btn, fontWeight: 600, cursor: submitDisabled ? 'default' : 'pointer', opacity: submitDisabled ? 0.5 : 1 },
+                    disabled: submitDisabled,
+                    onClick: () => void doCheckin(),
+                  }, checkinBusy ? '提交中…' : '提交'),
                 ),
-                h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' } },
-                  h('input', { type: 'radio', checked: strategy === 'postpone', onChange: () => setStrategy('postpone') }),
-                  '把后续所有任务整体延后一天',
-                ),
-                h('span', { style: { flex: 1 } }),
-                h('button', { type: 'button', style: { ...btn, fontWeight: 600 }, onClick: () => void doCheckin() }, '提交'),
+                strategy === 'nextday'
+                  ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+                      h('span', { style: { opacity: 0.75 } }, `明天（${tomorrowKey}）空闲时间：`),
+                      h('input', {
+                        type: 'text',
+                        value: nextdaySlots,
+                        onChange: (event) => setNextdaySlots(event.target.value),
+                        placeholder: '例如 09:00-12:00, 14:00-18:00',
+                        style: { flex: 1, minWidth: 200, boxSizing: 'border-box', padding: '5px 8px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-weak, rgba(255,255,255,.12))', background: 'transparent', color: 'inherit' },
+                      }),
+                    )
+                  : null,
+                strategy === 'nextday' && nextdaySlots.trim() !== '' && nextdaySlotParse.error !== ''
+                  ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-danger, #e5534b)' } }, nextdaySlotParse.error)
+                  : null,
+                h('div', { style: { fontSize: 12, opacity: 0.65, lineHeight: 1.5 } },
+                  strategy === 'postpone'
+                    ? `有今天未完成任务的 ${pendingLists.size} 个清单，共 ${affectedTasks.length} 项未完成任务（含今天）整体晚 1 天；其它清单不动。`
+                    : nextdaySlotParse.error !== ''
+                      ? nextdaySlots.trim() === ''
+                        ? `请填写明天（${tomorrowKey}）的空闲时间，例如 09:00-12:00, 14:00-18:00；系统会避开明天已有任务。`
+                        : '请先修正上面的时间格式。'
+                      : `今天未完成的 ${pending.length} 项（共 ${pendingMinutes} 分钟）会排进上述空闲时间；系统会避开明天已有任务，其它日期不动。`),
               ),
           note2 !== '' ? h('div', { style: { opacity: 0.75 } }, note2) : null,
           stats === null ? null : h('div', { style: { marginTop: 6, padding: '8px 10px', borderRadius: 8, background: 'var(--dsw-alias-bg-subtle, rgba(255,255,255,.04))' } },

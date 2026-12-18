@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Task List (dsh-tasklist)",
-    "description": "Turn study materials or work into an actionable, scheduled task list in DeepSeek Harness, then publish it to Feishu Docs and Bitable after you confirm. Adds a sidebar Task List panel with list, quadrant, calendar, progress, and review views, plus quick add, turning pending conversation questions into tasks, and daily reminders. Feishu credentials are configured in the panel's Settings.",
+    "description": "Turn study materials or work into an actionable, scheduled task list in DeepSeek Harness, then publish it to Feishu Docs and Bitable after you confirm. Adds a sidebar Task List panel with list, quadrant, calendar, progress, and review views, plus daily check-in with deferral, quick add, turning pending conversation questions into tasks, and daily reminders. Feishu credentials are configured in the panel's Settings.",
     "detail": "README.md"
   }
 }
